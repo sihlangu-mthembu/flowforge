@@ -1,0 +1,1101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FlowForge — Open-Source Local Workflow Engine</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23f59e0b'/><text x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='14' fill='%23090d16'>FF</text></svg>" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #090d16;
+    --panel: #0e1525;
+    --card: #131c31;
+    --card-hi: #19243d;
+    --border: rgba(148, 163, 184, 0.16);
+    --border-amber: rgba(245, 158, 11, 0.45);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --amber: #f59e0b;
+    --amber-lt: #fbbf24;
+    --orange: #f97316;
+    --green: #22c55e;
+    --red: #ef4444;
+    --cyan: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+  }
+  code, pre, textarea.code { font-family: 'JetBrains Mono', ui-monospace, Consolas, monospace; }
+
+  /* Top Bar */
+  .topbar {
+    height: 54px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    gap: 10px; z-index: 20; position: relative;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; flex-shrink: 0; }
+  .logo {
+    width: 32px; height: 32px; border-radius: 9px;
+    background: linear-gradient(135deg, var(--amber-lt), var(--orange));
+    color: #090d16; font-weight: 800; font-size: 13px;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 4px 14px rgba(245, 158, 11, 0.3);
+  }
+  .brand-title { font-weight: 800; font-size: 14px; letter-spacing: -0.02em; }
+  .brand-sub { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+
+  .wf-controls { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; max-width: 520px; }
+  select, input[type="text"], input[type="number"], input[type="password"], textarea {
+    background: #0a101d; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 12.5px; font-family: inherit;
+    outline: none; transition: border-color 0.15s;
+  }
+  select:focus, input:focus, textarea:focus { border-color: var(--amber); }
+  #wf-select { max-width: 220px; height: 32px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #wf-name { flex: 1; min-width: 140px; height: 32px; font-weight: 600; }
+
+  .actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .btn {
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    padding: 6px 11px; border-radius: 8px; font-weight: 600; font-size: 12px;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    transition: all 0.14s; white-space: nowrap;
+  }
+  .btn:hover { border-color: rgba(245, 158, 11, 0.5); background: var(--card-hi); }
+  .btn-primary {
+    background: linear-gradient(90deg, var(--amber), var(--orange));
+    color: #090d16; border: none; font-weight: 800;
+    box-shadow: 0 4px 14px rgba(245, 158, 11, 0.3);
+  }
+  .btn-primary:hover { filter: brightness(1.07); }
+  .btn-danger { border-color: rgba(239, 68, 68, 0.4); color: #f87171; }
+  .btn-danger:hover { background: rgba(239, 68, 68, 0.14); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+  /* Main 3-column layout */
+  .workspace { display: flex; height: calc(100vh - 54px); width: 100%; overflow: hidden; }
+
+  /* Left Palette */
+  .palette {
+    width: 236px; flex-shrink: 0; background: var(--panel);
+    border-right: 1px solid var(--border); display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+  .palette-head { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .palette-head input { width: 100%; }
+  .palette-list { flex: 1; overflow-y: auto; padding: 10px 10px 20px; }
+  .cat-label {
+    font-size: 10px; font-weight: 700; color: var(--amber);
+    text-transform: uppercase; letter-spacing: 0.12em; margin: 12px 4px 6px;
+  }
+  .cat-label:first-child { margin-top: 2px; }
+  .palette-item {
+    display: flex; align-items: center; gap: 9px; padding: 8px 9px;
+    border-radius: 9px; border: 1px solid var(--border); background: var(--card);
+    margin-bottom: 6px; cursor: pointer; transition: all 0.14s;
+  }
+  .palette-item:hover { border-color: var(--border-amber); transform: translateX(2px); background: var(--card-hi); }
+  .p-icon {
+    width: 26px; height: 26px; border-radius: 7px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 700; color: #090d16;
+  }
+  .p-name { font-weight: 600; font-size: 12px; color: var(--text); }
+  .p-desc { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 155px; }
+
+  /* Canvas Stage */
+  .stage-wrap {
+    flex: 1; position: relative; overflow: hidden;
+    background-color: var(--bg);
+    background-image: radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+    background-size: 22px 22px;
+    user-select: none;
+  }
+  #canvas-world {
+    position: absolute; top: 0; left: 0; width: 4000px; height: 2600px;
+    transform-origin: 0 0;
+  }
+  #edges-svg {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    pointer-events: none; overflow: visible;
+  }
+  .edge-path {
+    fill: none; stroke: rgba(148, 163, 184, 0.55); stroke-width: 2.4;
+    pointer-events: stroke; cursor: pointer; transition: stroke 0.15s, stroke-width 0.15s;
+  }
+  .edge-path:hover { stroke: var(--red); stroke-width: 3.4; }
+  .edge-path.true { stroke: rgba(34, 197, 94, 0.75); }
+  .edge-path.false { stroke: rgba(239, 68, 68, 0.7); }
+  .edge-path.active { stroke: var(--amber-lt); stroke-width: 3; }
+  .edge-draft { fill: none; stroke: var(--amber); stroke-width: 2.2; stroke-dasharray: 6 4; pointer-events: none; }
+
+  /* Nodes */
+  .node {
+    position: absolute; width: 214px; border-radius: 12px;
+    background: var(--card); border: 1.5px solid var(--border);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+    cursor: grab; transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .node:active { cursor: grabbing; }
+  .node.selected {
+    border-color: var(--amber);
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.28), 0 12px 30px rgba(0, 0, 0, 0.55);
+  }
+  .node.status-success { border-color: rgba(34, 197, 94, 0.75); }
+  .node.status-error { border-color: rgba(239, 68, 68, 0.85); }
+  .node.status-skipped { opacity: 0.52; }
+  .node-accent { height: 4px; border-radius: 10px 10px 0 0; }
+  .node-body { padding: 9px 11px 10px; }
+  .node-top { display: flex; align-items: center; gap: 8px; }
+  .node-icon {
+    width: 26px; height: 26px; border-radius: 7px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; color: #090d16; font-weight: 800;
+  }
+  .node-title { font-weight: 700; font-size: 12.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .node-type { font-size: 10.5px; color: var(--muted); }
+  .node-badge {
+    margin-top: 7px; font-size: 10.5px; font-weight: 600;
+    padding: 3px 7px; border-radius: 6px; display: inline-flex; align-items: center; gap: 5px;
+    font-family: 'JetBrains Mono', monospace;
+  }
+  .badge-ok { background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); }
+  .badge-err { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
+  .badge-skip { background: rgba(148, 163, 184, 0.12); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.25); }
+
+  /* Ports */
+  .port {
+    position: absolute; width: 13px; height: 13px; border-radius: 50%;
+    background: #1e293b; border: 2px solid var(--muted); cursor: crosshair;
+    transition: transform 0.12s, border-color 0.12s, background 0.12s;
+    z-index: 4;
+  }
+  .port:hover { transform: scale(1.28); border-color: var(--amber-lt); background: var(--amber); }
+  .port-in { left: -7px; top: 34px; }
+  .port-out { right: -7px; }
+  .port-out.true { border-color: var(--green); }
+  .port-out.false { border-color: var(--red); }
+  .port-label {
+    position: absolute; right: 12px; font-size: 9.5px; font-weight: 700;
+    color: var(--muted); text-transform: uppercase; pointer-events: none;
+  }
+
+  /* Bottom HUD */
+  .canvas-hud {
+    position: absolute; bottom: 14px; left: 14px; right: 14px;
+    display: flex; align-items: center; justify-content: space-between;
+    pointer-events: none; gap: 10px;
+  }
+  .hud-group {
+    pointer-events: auto; display: flex; align-items: center; gap: 6px;
+    background: rgba(14, 21, 37, 0.9); backdrop-filter: blur(8px);
+    border: 1px solid var(--border); padding: 5px 9px; border-radius: 10px;
+  }
+  .status-pill { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .status-pill b { color: var(--amber-lt); }
+
+  /* Right Inspector */
+  .inspector {
+    width: 350px; flex-shrink: 0; background: var(--panel);
+    border-left: 1px solid var(--border); display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+  .insp-head {
+    padding: 12px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .insp-tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .insp-tab {
+    flex: 1; text-align: center; padding: 9px; font-weight: 600; font-size: 12px;
+    color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent;
+  }
+  .insp-tab.active { color: var(--amber-lt); border-bottom-color: var(--amber); background: rgba(245, 158, 11, 0.06); }
+  .insp-body { flex: 1; overflow-y: auto; padding: 14px; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }
+  .field input[type="text"], .field input[type="number"], .field select, .field textarea { width: 100%; }
+  .field textarea { min-height: 84px; resize: vertical; line-height: 1.45; }
+  .field textarea.code { min-height: 120px; font-size: 11.5px; color: #fde68a; }
+  .json-box {
+    background: #070b13; border: 1px solid var(--border); border-radius: 9px;
+    padding: 10px; font-size: 11.5px; line-height: 1.45; color: #cbd5e1;
+    overflow-x: auto; white-space: pre-wrap; word-break: break-word; max-height: 460px;
+  }
+  .empty-state { color: var(--muted); text-align: center; padding: 36px 16px; line-height: 1.6; }
+
+  /* Modal */
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(4, 7, 14, 0.72); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; z-index: 50;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    width: 600px; max-width: 92vw; max-height: 82vh; background: var(--panel);
+    border: 1px solid var(--border-amber); border-radius: 14px;
+    display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+  }
+  .modal-head {
+    padding: 13px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; font-weight: 700;
+  }
+  .modal-body { padding: 16px; overflow-y: auto; flex: 1; }
+  .exec-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 9px 11px; border-radius: 9px; border: 1px solid var(--border);
+    background: var(--card); margin-bottom: 7px; cursor: pointer;
+  }
+  .exec-row:hover { border-color: var(--border-amber); }
+
+  /* Toast */
+  #toast {
+    position: fixed; bottom: 20px; right: 370px; z-index: 60;
+    background: var(--card-hi); border: 1px solid var(--amber); color: var(--text);
+    padding: 9px 14px; border-radius: 10px; font-weight: 600; font-size: 12px;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5); display: none;
+  }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <div class="logo">FF</div>
+    <div>
+      <div class="brand-title">FlowForge</div>
+      <div class="brand-sub">MIT Local Workflow Engine</div>
+    </div>
+  </div>
+
+  <div class="wf-controls">
+    <select id="wf-select" title="Switch workflow"></select>
+    <input id="wf-name" type="text" placeholder="Workflow name" />
+    <label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);cursor:pointer;">
+      <input id="wf-active" type="checkbox" /> Active
+    </label>
+  </div>
+
+  <div class="actions">
+    <button class="btn" id="btn-new">+ New</button>
+    <button class="btn" id="btn-import">Import n8n</button>
+    <button class="btn" id="btn-export">Export</button>
+    <button class="btn" id="btn-history">History</button>
+    <button class="btn" id="btn-secrets">Secrets</button>
+    <button class="btn" id="btn-save">Save</button>
+    <button class="btn btn-primary" id="btn-run">▶ Run Workflow</button>
+  </div>
+</div>
+
+<div class="workspace">
+  <!-- Left Node Palette -->
+  <div class="palette">
+    <div class="palette-head">
+      <input id="palette-search" type="text" placeholder="Search 16 nodes…" />
+    </div>
+    <div class="palette-list" id="palette-list"></div>
+  </div>
+
+  <!-- Interactive Node Graph Canvas -->
+  <div class="stage-wrap" id="stage">
+    <div id="canvas-world">
+      <svg id="edges-svg"></svg>
+      <div id="nodes-layer"></div>
+    </div>
+
+    <div class="canvas-hud">
+      <div class="hud-group">
+        <button class="btn" id="zoom-out">−</button>
+        <span id="zoom-label" style="min-width:40px;text-align:center;font-weight:600;font-size:11.5px;">100%</span>
+        <button class="btn" id="zoom-in">+</button>
+        <button class="btn" id="zoom-fit" title="Fit graph to screen">Fit</button>
+        <button class="btn" id="btn-layout" title="Auto-arrange nodes cleanly">Auto-Layout</button>
+      </div>
+      <div class="hud-group">
+        <div class="status-pill" id="run-summary">Ready · Ctrl+S save · Ctrl+Enter run · Del remove node</div>
+      </div>
+      <div class="hud-group" id="webhook-hud" style="display:none;">
+        <span style="font-size:11px;color:var(--muted);">Webhook:</span>
+        <code id="webhook-url" style="font-size:11px;color:var(--amber-lt);"></code>
+        <button class="btn btn-primary" id="btn-test-webhook" style="padding:3px 8px;font-size:11px;">Test POST</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right Node Inspector -->
+  <div class="inspector">
+    <div class="insp-head">
+      <strong id="insp-title">Inspector</strong>
+      <button class="btn btn-danger" id="btn-del-node" style="display:none;padding:4px 8px;">Delete</button>
+    </div>
+    <div class="insp-tabs">
+      <div class="insp-tab active" data-tab="config">Config</div>
+      <div class="insp-tab" data-tab="output">Last Output</div>
+    </div>
+    <div class="insp-body" id="insp-body"></div>
+  </div>
+</div>
+
+<!-- Executions History Modal -->
+<div class="modal-bg" id="modal-history">
+  <div class="modal">
+    <div class="modal-head">
+      <span>Execution History (SQLite)</span>
+      <button class="btn" onclick="closeModal('modal-history')">✕</button>
+    </div>
+    <div class="modal-body" id="history-list"></div>
+  </div>
+</div>
+
+<!-- Secrets Vault Modal -->
+<div class="modal-bg" id="modal-secrets">
+  <div class="modal">
+    <div class="modal-head">
+      <span>Encrypted Secrets Vault (Fernet · use via <code>{{ $secret.KEY }}</code>)</span>
+      <button class="btn" onclick="closeModal('modal-secrets')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex;gap:8px;margin-bottom:14px;">
+        <input id="sec-key" type="text" placeholder="e.g. GEMINI_API_KEY" style="flex:1;" />
+        <input id="sec-val" type="password" placeholder="Secret value" style="flex:1.4;" />
+        <button class="btn btn-primary" id="btn-save-secret">Save</button>
+      </div>
+      <div id="secrets-list"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Test Webhook Modal -->
+<div class="modal-bg" id="modal-webhook">
+  <div class="modal">
+    <div class="modal-head">
+      <span>Send Live Test Webhook</span>
+      <button class="btn" onclick="closeModal('modal-webhook')">✕</button>
+    </div>
+    <div class="modal-body">
+      <p style="color:var(--muted);margin-top:0;">Target: <code id="wh-modal-url" style="color:var(--amber-lt);"></code></p>
+      <textarea id="wh-test-body" class="code" style="width:100%;min-height:150px;">{"invoice_id": "INV-2026-104", "vendor": "Transnet Freight", "amount": 4250, "currency": "ZAR"}</textarea>
+      <div style="margin-top:12px;display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" onclick="closeModal('modal-webhook')">Cancel</button>
+        <button class="btn btn-primary" id="btn-send-webhook">⚡ Send Live POST</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Import n8n JSON Modal -->
+<div class="modal-bg" id="modal-import">
+  <div class="modal">
+    <div class="modal-head">
+      <span>Import n8n Workflow JSON</span>
+      <button class="btn" onclick="closeModal('modal-import')">✕</button>
+    </div>
+    <div class="modal-body">
+      <p style="color:var(--muted);margin-top:0;">Paste an exported n8n workflow JSON below. FlowForge maps standard triggers, HTTP, If/Switch, Set, and Code nodes automatically.</p>
+      <textarea id="import-json" class="code" style="width:100%;min-height:220px;" placeholder='{"name": "My n8n Flow", "nodes": [...], "connections": {...}}'></textarea>
+      <div style="margin-top:12px;display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" onclick="closeModal('modal-import')">Cancel</button>
+        <button class="btn btn-primary" id="btn-do-import">Import Workflow</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const state = {
+  catalog: [],
+  byType: {},
+  workflows: [],
+  current: null,
+  selectedNodeId: null,
+  inspTab: 'config',
+  lastExec: null,
+  pan: { x: 20, y: 20 },
+  zoom: 0.92,
+  draggingNode: null,
+  panning: null,
+  connecting: null,
+};
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.display = 'none'; }, 2800);
+}
+
+function openModal(id) { document.getElementById(id).classList.add('open'); }
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json' },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
+}
+
+function applyTransform() {
+  const world = document.getElementById('canvas-world');
+  world.style.transform = `translate(${state.pan.x}px, ${state.pan.y}px) scale(${state.zoom})`;
+  document.getElementById('zoom-label').textContent = `${Math.round(state.zoom * 100)}%`;
+}
+
+function renderPalette(filter = '') {
+  const q = filter.trim().toLowerCase();
+  const cats = ['Triggers', 'Actions', 'Logic', 'Data'];
+  const container = document.getElementById('palette-list');
+  container.innerHTML = '';
+  for (const cat of cats) {
+    const items = state.catalog.filter(n => n.category === cat && (!q || n.label.toLowerCase().includes(q) || n.description.toLowerCase().includes(q)));
+    if (!items.length) continue;
+    const h = document.createElement('div');
+    h.className = 'cat-label';
+    h.textContent = cat;
+    container.appendChild(h);
+    for (const spec of items) {
+      const el = document.createElement('div');
+      el.className = 'palette-item';
+      el.innerHTML = `
+        <div class="p-icon" style="background:${spec.color}">${spec.icon}</div>
+        <div style="min-width:0;">
+          <div class="p-name">${spec.label}</div>
+          <div class="p-desc">${spec.description}</div>
+        </div>`;
+      el.onclick = () => addNodeToCanvas(spec);
+      container.appendChild(el);
+    }
+  }
+}
+
+function addNodeToCanvas(spec) {
+  if (!state.current) return;
+  const id = 'n_' + Math.random().toString(36).slice(2, 8);
+  const cfg = {};
+  for (const f of (spec.fields || [])) cfg[f.name] = f.default;
+  const offset = (state.current.nodes.length % 5) * 45;
+  const node = {
+    id,
+    type: spec.type,
+    name: spec.label,
+    x: Math.round((240 - state.pan.x) / state.zoom + offset),
+    y: Math.round((140 - state.pan.y) / state.zoom + offset),
+    config: cfg,
+  };
+  state.current.nodes.push(node);
+  state.selectedNodeId = id;
+  renderGraph();
+  renderInspector();
+  toast(`Added ${spec.label}`);
+}
+
+function getPortCoords(nodeId, kind, handle = 'main') {
+  const n = state.current.nodes.find(x => x.id === nodeId);
+  if (!n) return { x: 0, y: 0 };
+  const spec = state.byType[n.type] || { outputs: ['main'] };
+  if (kind === 'in') return { x: n.x, y: n.y + 40 };
+  const outs = spec.outputs || ['main'];
+  const idx = Math.max(0, outs.indexOf(handle));
+  const spacing = outs.length === 1 ? 0 : 24;
+  const startY = outs.length === 1 ? 40 : 28;
+  return { x: n.x + 214, y: n.y + startY + idx * spacing };
+}
+
+function bezier(a, b) {
+  const dx = Math.max(55, Math.abs(b.x - a.x) * 0.5);
+  return `M ${a.x} ${a.y} C ${a.x + dx} ${a.y}, ${b.x - dx} ${b.y}, ${b.x} ${b.y}`;
+}
+
+function renderEdges() {
+  const svg = document.getElementById('edges-svg');
+  svg.innerHTML = '';
+  if (!state.current) return;
+  for (const e of state.current.edges) {
+    const a = getPortCoords(e.source, 'out', e.sourceHandle || 'main');
+    const b = getPortCoords(e.target, 'in', 'main');
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    const cls = ['edge-path'];
+    if (e.sourceHandle === 'true') cls.push('true');
+    if (e.sourceHandle === 'false') cls.push('false');
+    if (state.lastExec?.node_results?.[e.target]?.status === 'success') cls.push('active');
+    p.setAttribute('class', cls.join(' '));
+    p.setAttribute('d', bezier(a, b));
+    p.title = 'Click to disconnect';
+    p.onclick = (ev) => {
+      ev.stopPropagation();
+      state.current.edges = state.current.edges.filter(x => x.id !== e.id);
+      renderEdges();
+      toast('Connection removed');
+    };
+    svg.appendChild(p);
+  }
+  if (state.connecting) {
+    const a = getPortCoords(state.connecting.source, 'out', state.connecting.handle);
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('class', 'edge-draft');
+    p.setAttribute('d', bezier(a, state.connecting.cursor));
+    svg.appendChild(p);
+  }
+}
+
+function renderGraph() {
+  const layer = document.getElementById('nodes-layer');
+  layer.innerHTML = '';
+  if (!state.current) return;
+
+  const hasWebhook = state.current.nodes.some(n => n.type === 'webhook_trigger');
+  const whHud = document.getElementById('webhook-hud');
+  if (hasWebhook) {
+    whHud.style.display = 'flex';
+    document.getElementById('webhook-url').textContent = `${location.origin}/webhook/${state.current.id}`;
+  } else {
+    whHud.style.display = 'none';
+  }
+
+  for (const n of state.current.nodes) {
+    const spec = state.byType[n.type] || { color: '#64748b', icon: '◆', label: n.type, inputs: ['main'], outputs: ['main'] };
+    const res = state.lastExec?.node_results?.[n.id];
+    const el = document.createElement('div');
+    el.className = 'node' + (state.selectedNodeId === n.id ? ' selected' : '') + (res ? ` status-${res.status}` : '');
+    el.style.left = n.x + 'px';
+    el.style.top = n.y + 'px';
+    el.dataset.id = n.id;
+
+    let badge = '';
+    if (res) {
+      const tries = res.attempts && res.attempts > 1 ? ` · ${res.attempts} tries` : '';
+      if (res.status === 'success') badge = `<div class="node-badge badge-ok">✓ ${res.duration_ms}ms · ${res.output_count} item${res.output_count === 1 ? '' : 's'}${tries}</div>`;
+      else if (res.status === 'error') badge = `<div class="node-badge badge-err">✕ error${tries}</div>`;
+      else badge = `<div class="node-badge badge-skip">○ skipped</div>`;
+    }
+
+    el.innerHTML = `
+      <div class="node-accent" style="background:${spec.color}"></div>
+      <div class="node-body">
+        <div class="node-top">
+          <div class="node-icon" style="background:${spec.color}">${spec.icon}</div>
+          <div style="min-width:0;">
+            <div class="node-title">${escapeHtml(n.name || spec.label)}</div>
+            <div class="node-type">${escapeHtml(spec.label)}</div>
+          </div>
+        </div>
+        ${badge}
+      </div>`;
+
+    // Input port
+    if ((spec.inputs || []).length) {
+      const pin = document.createElement('div');
+      pin.className = 'port port-in';
+      pin.title = 'Input';
+      pin.onmouseup = (ev) => {
+        ev.stopPropagation();
+        if (state.connecting && state.connecting.source !== n.id) {
+          const dup = state.current.edges.some(e =>
+            e.source === state.connecting.source &&
+            (e.sourceHandle || 'main') === state.connecting.handle &&
+            e.target === n.id
+          );
+          if (!dup) {
+            state.current.edges.push({
+              id: 'e_' + Math.random().toString(36).slice(2, 8),
+              source: state.connecting.source,
+              sourceHandle: state.connecting.handle,
+              target: n.id,
+              targetHandle: 'main',
+            });
+          }
+          state.connecting = null;
+          renderEdges();
+        }
+      };
+      el.appendChild(pin);
+    }
+
+    // Output ports
+    const outs = spec.outputs || ['main'];
+    outs.forEach((handle, idx) => {
+      const top = outs.length === 1 ? 34 : 22 + idx * 24;
+      const pout = document.createElement('div');
+      pout.className = `port port-out ${handle}`;
+      pout.style.top = top + 'px';
+      pout.title = `Drag from "${handle}" to another node's input`;
+      pout.onmousedown = (ev) => {
+        ev.stopPropagation();
+        const pt = getPortCoords(n.id, 'out', handle);
+        state.connecting = { source: n.id, handle, cursor: pt };
+        renderEdges();
+      };
+      el.appendChild(pout);
+      if (outs.length > 1) {
+        const lbl = document.createElement('div');
+        lbl.className = 'port-label';
+        lbl.style.top = (top + 1) + 'px';
+        lbl.textContent = handle;
+        el.appendChild(lbl);
+      }
+    });
+
+    el.onmousedown = (ev) => {
+      if (ev.target.classList.contains('port')) return;
+      ev.stopPropagation();
+      state.selectedNodeId = n.id;
+      state.draggingNode = {
+        node: n,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        origX: n.x,
+        origY: n.y,
+      };
+      renderGraph();
+      renderInspector();
+    };
+
+    layer.appendChild(el);
+  }
+  renderEdges();
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+function renderInspector() {
+  const body = document.getElementById('insp-body');
+  const delBtn = document.getElementById('btn-del-node');
+  const title = document.getElementById('insp-title');
+  const node = state.current?.nodes?.find(n => n.id === state.selectedNodeId);
+
+  if (!node) {
+    title.textContent = 'Inspector';
+    delBtn.style.display = 'none';
+    body.innerHTML = `<div class="empty-state">Click any node on the canvas to edit its configuration or inspect its JSON output.<br/><br/>Drag from a right-hand output dot to a left-hand input dot to connect nodes.</div>`;
+    return;
+  }
+
+  const spec = state.byType[node.type] || { label: node.type, fields: [] };
+  title.textContent = node.name || spec.label;
+  delBtn.style.display = 'inline-flex';
+
+  if (state.inspTab === 'output') {
+    const res = state.lastExec?.node_results?.[node.id];
+    if (!res) {
+      body.innerHTML = `<div class="empty-state">No execution output yet.<br/>Click <b>▶ Run Workflow</b> to see live results.</div>`;
+      return;
+    }
+    body.innerHTML = `
+      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+        <span class="node-badge ${res.status === 'success' ? 'badge-ok' : res.status === 'error' ? 'badge-err' : 'badge-skip'}">${res.status.toUpperCase()}</span>
+        <span class="node-badge badge-skip">${res.duration_ms} ms</span>
+        <span class="node-badge badge-skip">in: ${res.input_count} · out: ${res.output_count}</span>
+      </div>
+      ${res.error ? `<div class="json-box" style="border-color:var(--red);color:#fca5a5;margin-bottom:10px;">${escapeHtml(res.error)}</div>` : ''}
+      <div style="font-size:11px;font-weight:700;color:var(--amber);text-transform:uppercase;letter-spacing:0.08em;margin-bottom:6px;">Output Items (by port)</div>
+      <div class="json-box">${escapeHtml(JSON.stringify(res.outputs, null, 2))}</div>
+    `;
+    return;
+  }
+
+  // Config tab
+  body.innerHTML = '';
+  const nameField = document.createElement('div');
+  nameField.className = 'field';
+  nameField.innerHTML = `<label>Node Name</label><input type="text" value="${escapeHtml(node.name)}" />`;
+  nameField.querySelector('input').oninput = (e) => {
+    node.name = e.target.value;
+    title.textContent = node.name;
+    renderGraph();
+  };
+  body.appendChild(nameField);
+
+  node.config = node.config || {};
+  for (const f of (spec.fields || [])) {
+    const wrap = document.createElement('div');
+    wrap.className = 'field';
+    const val = node.config[f.name] ?? f.default ?? '';
+    if (f.kind === 'select') {
+      wrap.innerHTML = `<label>${escapeHtml(f.label)}</label><select>${f.options.map(o => `<option value="${escapeHtml(o)}" ${o === val ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('')}</select>`;
+      wrap.querySelector('select').onchange = (e) => { node.config[f.name] = e.target.value; };
+    } else if (f.kind === 'boolean') {
+      wrap.innerHTML = `<label style="display:flex;align-items:center;gap:7px;cursor:pointer;"><input type="checkbox" ${val ? 'checked' : ''} /> ${escapeHtml(f.label)}</label>`;
+      wrap.querySelector('input').onchange = (e) => { node.config[f.name] = e.target.checked; };
+    } else if (f.kind === 'textarea' || f.kind === 'json' || f.kind === 'code') {
+      const strVal = typeof val === 'string' ? val : JSON.stringify(val, null, 2);
+      wrap.innerHTML = `<label>${escapeHtml(f.label)}</label><textarea class="${f.kind === 'code' || f.kind === 'json' ? 'code' : ''}">${escapeHtml(strVal)}</textarea>`;
+      wrap.querySelector('textarea').oninput = (e) => { node.config[f.name] = e.target.value; };
+    } else if (f.kind === 'number') {
+      wrap.innerHTML = `<label>${escapeHtml(f.label)}</label><input type="number" value="${escapeHtml(val)}" />`;
+      wrap.querySelector('input').oninput = (e) => { node.config[f.name] = Number(e.target.value); };
+    } else {
+      wrap.innerHTML = `<label>${escapeHtml(f.label)}</label><input type="text" value="${escapeHtml(val)}" />`;
+      wrap.querySelector('input').oninput = (e) => { node.config[f.name] = e.target.value; };
+    }
+    body.appendChild(wrap);
+  }
+
+  const hint = document.createElement('div');
+  hint.style.cssText = 'font-size:11px;color:var(--dim);line-height:1.5;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);';
+  hint.innerHTML = `Tip: Use <code>{{ $json.field }}</code>, <code>{{ $node["Name"].json.field }}</code>, <code>{{ $secret.KEY }}</code>, or <code>{{ $now }}</code>.`;
+  body.appendChild(hint);
+}
+
+async function loadWorkflows(selectId = null) {
+  const data = await api('/api/workflows');
+  state.workflows = data.workflows;
+  const sel = document.getElementById('wf-select');
+  sel.innerHTML = state.workflows.map(w => `<option value="${w.id}">${escapeHtml(w.name)}</option>`).join('');
+  const target = state.workflows.find(w => w.id === selectId) || state.workflows[0];
+  if (target) selectWorkflow(target);
+}
+
+function fitView() {
+  if (!state.current || !state.current.nodes.length) {
+    state.pan = { x: 20, y: 20 }; state.zoom = 0.92; applyTransform(); return;
+  }
+  const rect = stage.getBoundingClientRect();
+  const pad = 64;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const n of state.current.nodes) {
+    minX = Math.min(minX, n.x);
+    minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + 220);
+    maxY = Math.max(maxY, n.y + 100);
+  }
+  const gw = Math.max(240, maxX - minX);
+  const gh = Math.max(120, maxY - minY);
+  const z = Math.max(0.45, Math.min(1.0, Math.min((rect.width - pad * 2) / gw, (rect.height - pad * 2 - 40) / gh)));
+  state.zoom = Math.round(z * 100) / 100;
+  state.pan = {
+    x: Math.round((rect.width - gw * state.zoom) / 2 - minX * state.zoom),
+    y: Math.round((rect.height - 30 - gh * state.zoom) / 2 - minY * state.zoom),
+  };
+  applyTransform();
+}
+
+function selectWorkflow(wf) {
+  state.current = JSON.parse(JSON.stringify(wf));
+  state.selectedNodeId = state.current.nodes[0]?.id || null;
+  state.lastExec = null;
+  document.getElementById('wf-select').value = wf.id;
+  document.getElementById('wf-name').value = wf.name;
+  document.getElementById('wf-active').checked = !!wf.active;
+  document.getElementById('run-summary').textContent = `${wf.nodes.length} nodes · ${wf.edges.length} connections`;
+  renderGraph();
+  renderInspector();
+  fitView();
+}
+
+async function saveCurrent() {
+  if (!state.current) return;
+  state.current.name = document.getElementById('wf-name').value.trim() || 'Untitled Workflow';
+  state.current.active = document.getElementById('wf-active').checked;
+  const saved = await api(`/api/workflows/${state.current.id}`, {
+    method: 'PUT',
+    body: JSON.stringify(state.current),
+  });
+  state.current = saved;
+  await loadWorkflows(saved.id);
+  toast('Workflow saved to SQLite');
+}
+
+async function runCurrent() {
+  if (!state.current) return;
+  const btn = document.getElementById('btn-run');
+  btn.disabled = true;
+  btn.textContent = 'Running…';
+  try {
+    await saveCurrent();
+    const exec = await api(`/api/workflows/${state.current.id}/run`, { method: 'POST', body: '{}' });
+    state.lastExec = exec;
+    state.inspTab = 'output';
+    document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
+    renderGraph();
+    renderInspector();
+    const okCount = Object.values(exec.node_results).filter(r => r.status === 'success').length;
+    document.getElementById('run-summary').innerHTML = exec.status === 'success'
+      ? `<b>✓ Success</b> · ${okCount} nodes executed in ${exec.duration_ms}ms`
+      : `<b style="color:var(--red);">✕ Error</b> · ${escapeHtml(exec.error || 'failed')}`;
+    toast(exec.status === 'success' ? `Executed in ${exec.duration_ms}ms` : 'Workflow finished with error');
+  } catch (err) {
+    toast(`Run failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '▶ Run Workflow';
+  }
+}
+
+// Stage pan / drag / connect handlers
+const stage = document.getElementById('stage');
+stage.onmousedown = (ev) => {
+  if (ev.target.closest('.node') || ev.target.closest('.canvas-hud')) return;
+  state.panning = { startX: ev.clientX, startY: ev.clientY, origX: state.pan.x, origY: state.pan.y };
+};
+window.onmousemove = (ev) => {
+  if (state.draggingNode) {
+    const d = state.draggingNode;
+    d.node.x = Math.round(d.origX + (ev.clientX - d.startX) / state.zoom);
+    d.node.y = Math.round(d.origY + (ev.clientY - d.startY) / state.zoom);
+    const el = document.querySelector(`.node[data-id="${d.node.id}"]`);
+    if (el) { el.style.left = d.node.x + 'px'; el.style.top = d.node.y + 'px'; }
+    renderEdges();
+  } else if (state.panning) {
+    state.pan.x = state.panning.origX + (ev.clientX - state.panning.startX);
+    state.pan.y = state.panning.origY + (ev.clientY - state.panning.startY);
+    applyTransform();
+  } else if (state.connecting) {
+    const rect = stage.getBoundingClientRect();
+    state.connecting.cursor = {
+      x: (ev.clientX - rect.left - state.pan.x) / state.zoom,
+      y: (ev.clientY - rect.top - state.pan.y) / state.zoom,
+    };
+    renderEdges();
+  }
+};
+window.onmouseup = () => {
+  state.draggingNode = null;
+  state.panning = null;
+  if (state.connecting) { state.connecting = null; renderEdges(); }
+};
+
+// Buttons & Tabs
+document.getElementById('wf-select').onchange = (e) => {
+  const wf = state.workflows.find(w => w.id === e.target.value);
+  if (wf) selectWorkflow(wf);
+};
+document.getElementById('palette-search').oninput = (e) => renderPalette(e.target.value);
+document.getElementById('btn-save').onclick = saveCurrent;
+document.getElementById('btn-run').onclick = runCurrent;
+document.getElementById('btn-new').onclick = async () => {
+  const wf = await api('/api/workflows', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: 'New Workflow',
+      nodes: [{ id: 'n1', type: 'manual_trigger', name: 'Manual Trigger', x: 80, y: 180, config: { payload: '{"hello": "world"}' } }],
+      edges: [],
+    }),
+  });
+  await loadWorkflows(wf.id);
+  toast('Created new workflow');
+};
+document.getElementById('btn-del-node').onclick = () => {
+  if (!state.current || !state.selectedNodeId) return;
+  const id = state.selectedNodeId;
+  state.current.nodes = state.current.nodes.filter(n => n.id !== id);
+  state.current.edges = state.current.edges.filter(e => e.source !== id && e.target !== id);
+  state.selectedNodeId = null;
+  renderGraph();
+  renderInspector();
+};
+document.querySelectorAll('.insp-tab').forEach(tab => {
+  tab.onclick = () => {
+    state.inspTab = tab.dataset.tab;
+    document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t === tab));
+    renderInspector();
+  };
+});
+document.getElementById('zoom-in').onclick = () => { state.zoom = Math.min(1.6, state.zoom + 0.1); applyTransform(); };
+document.getElementById('zoom-out').onclick = () => { state.zoom = Math.max(0.45, state.zoom - 0.1); applyTransform(); };
+document.getElementById('zoom-fit').onclick = fitView;
+
+function autoLayout() {
+  if (!state.current || !state.current.nodes.length) return;
+  const nodes = state.current.nodes;
+  const edges = state.current.edges;
+  const indeg = Object.fromEntries(nodes.map(n => [n.id, 0]));
+  const adj = Object.fromEntries(nodes.map(n => [n.id, []]));
+  for (const e of edges) {
+    if (adj[e.source] && indeg[e.target] !== undefined) {
+      adj[e.source].push(e.target);
+      indeg[e.target]++;
+    }
+  }
+  const depth = {};
+  const q = nodes.filter(n => indeg[n.id] === 0).map(n => n.id);
+  for (const id of q) depth[id] = 0;
+  let head = 0;
+  while (head < q.length) {
+    const u = q[head++];
+    for (const v of adj[u]) {
+      depth[v] = Math.max(depth[v] ?? 0, (depth[u] ?? 0) + 1);
+      indeg[v]--;
+      if (indeg[v] === 0) q.push(v);
+    }
+  }
+  const cols = {};
+  for (const n of nodes) {
+    const d = depth[n.id] ?? 0;
+    cols[d] = cols[d] || [];
+    cols[d].push(n);
+  }
+  for (const [colIdx, list] of Object.entries(cols)) {
+    const x = 60 + Number(colIdx) * 275;
+    const totalH = (list.length - 1) * 150;
+    list.forEach((n, i) => {
+      n.x = x;
+      n.y = Math.round(210 - totalH / 2 + i * 150);
+    });
+  }
+  renderGraph();
+  fitView();
+  toast('Auto-layout applied');
+}
+document.getElementById('btn-layout').onclick = autoLayout;
+
+document.getElementById('btn-test-webhook').onclick = () => {
+  if (!state.current) return;
+  const url = `${location.origin}/webhook/${state.current.id}`;
+  document.getElementById('wh-modal-url').textContent = url;
+  const whNode = state.current.nodes.find(n => n.type === 'webhook_trigger');
+  if (whNode?.config?.sample_payload) {
+    document.getElementById('wh-test-body').value = whNode.config.sample_payload;
+  }
+  openModal('modal-webhook');
+};
+
+document.getElementById('btn-send-webhook').onclick = async () => {
+  if (!state.current) return;
+  try {
+    const bodyText = document.getElementById('wh-test-body').value;
+    JSON.parse(bodyText); // validate JSON
+    await saveCurrent();
+    const exec = await api(`/webhook/${state.current.id}`, { method: 'POST', body: bodyText });
+    closeModal('modal-webhook');
+    state.lastExec = exec;
+    state.inspTab = 'output';
+    document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
+    renderGraph();
+    renderInspector();
+    const okCount = Object.values(exec.node_results).filter(r => r.status === 'success').length;
+    document.getElementById('run-summary').innerHTML = `<b>⚡ Webhook 200</b> · ${okCount} nodes in ${exec.duration_ms}ms`;
+    toast(`Webhook triggered (${exec.duration_ms}ms)`);
+  } catch (err) {
+    toast(`Webhook error: ${err.message}`);
+  }
+};
+
+// Keyboard shortcuts: Ctrl+S save, Ctrl+Enter run, Delete removes selected node
+window.addEventListener('keydown', (ev) => {
+  const tag = (document.activeElement?.tagName || '').toLowerCase();
+  const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+    ev.preventDefault();
+    saveCurrent();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+    ev.preventDefault();
+    runCurrent();
+  } else if (!typing && (ev.key === 'Delete' || ev.key === 'Backspace') && state.selectedNodeId) {
+    ev.preventDefault();
+    document.getElementById('btn-del-node').click();
+  }
+});
+
+document.getElementById('btn-export').onclick = () => {
+  if (!state.current) return;
+  const blob = new Blob([JSON.stringify(state.current, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${state.current.id}.json`;
+  a.click();
+};
+
+document.getElementById('btn-import').onclick = () => openModal('modal-import');
+document.getElementById('btn-do-import').onclick = async () => {
+  try {
+    const raw = JSON.parse(document.getElementById('import-json').value);
+    const wf = await api('/api/workflows/import-n8n', { method: 'POST', body: JSON.stringify(raw) });
+    closeModal('modal-import');
+    document.getElementById('import-json').value = '';
+    await loadWorkflows(wf.id);
+    toast(`Imported "${wf.name}"`);
+  } catch (err) {
+    toast(`Import error: ${err.message}`);
+  }
+};
+
+document.getElementById('btn-history').onclick = async () => {
+  openModal('modal-history');
+  const data = await api(`/api/executions?workflow_id=${state.current?.id || ''}&limit=25`);
+  const list = document.getElementById('history-list');
+  if (!data.executions.length) {
+    list.innerHTML = `<div class="empty-state">No executions recorded yet for this workflow.</div>`;
+    return;
+  }
+  list.innerHTML = '';
+  for (const ex of data.executions) {
+    const row = document.createElement('div');
+    row.className = 'exec-row';
+    row.innerHTML = `
+      <div>
+        <strong>${escapeHtml(ex.workflow_name)}</strong>
+        <div style="font-size:11px;color:var(--muted);">${ex.started_at} · trigger: ${ex.trigger_type} · ${ex.duration_ms}ms</div>
+      </div>
+      <span class="node-badge ${ex.status === 'success' ? 'badge-ok' : 'badge-err'}">${ex.status.toUpperCase()}</span>`;
+    row.onclick = () => {
+      state.lastExec = ex;
+      state.inspTab = 'output';
+      document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
+      closeModal('modal-history');
+      renderGraph();
+      renderInspector();
+      toast(`Loaded execution ${ex.id}`);
+    };
+    list.appendChild(row);
+  }
+};
+
+async function refreshSecrets() {
+  const data = await api('/api/secrets');
+  const list = document.getElementById('secrets-list');
+  if (!data.secrets.length) {
+    list.innerHTML = `<div class="empty-state" style="padding:18px;">No secrets stored yet.</div>`;
+    return;
+  }
+  list.innerHTML = '';
+  for (const s of data.secrets) {
+    const row = document.createElement('div');
+    row.className = 'exec-row';
+    row.style.cursor = 'default';
+    row.innerHTML = `
+      <div><code>${escapeHtml(s.key)}</code><div style="font-size:10.5px;color:var(--muted);">Updated ${s.updated_at}</div></div>
+      <button class="btn btn-danger" style="padding:4px 8px;">Delete</button>`;
+    row.querySelector('button').onclick = async () => {
+      await api(`/api/secrets/${encodeURIComponent(s.key)}`, { method: 'DELETE' });
+      refreshSecrets();
+      toast(`Deleted ${s.key}`);
+    };
+    list.appendChild(row);
+  }
+}
+document.getElementById('btn-secrets').onclick = () => { openModal('modal-secrets'); refreshSecrets(); };
+document.getElementById('btn-save-secret').onclick = async () => {
+  const key = document.getElementById('sec-key').value.trim();
+  const value = document.getElementById('sec-val').value;
+  if (!key) return toast('Enter a secret key');
+  await api('/api/secrets', { method: 'POST', body: JSON.stringify({ key, value }) });
+  document.getElementById('sec-key').value = '';
+  document.getElementById('sec-val').value = '';
+  refreshSecrets();
+  toast(`Saved secret ${key}`);
+};
+
+(async function init() {
+  applyTransform();
+  const nodesData = await api('/api/nodes');
+  state.catalog = nodesData.nodes;
+  state.byType = Object.fromEntries(state.catalog.map(n => [n.type, n]));
+  renderPalette();
+  await loadWorkflows();
+})();
+</script>
+</body>
+</html>

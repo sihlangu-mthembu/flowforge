@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+data/*.db
+data/.vault.key
+data/workspace/
+.env

@@ -554,3 +554,69 @@ def seed_if_empty(store: Store) -> None:
             ],
         }
     )
+
+    store.save_workflow(
+        {
+            "id": "wf_invoice_extract_verify",
+            "name": "Checked Invoice Extract → Auto vs Review (A2/E5)",
+            "description": "Verifies extracted invoice fields against verbatim source quotes, normalizes ZAR currency ('R1,250,000.00' = 1250000), checks subtotal + VAT == total, and routes to auto-post or human review.",
+            "active": False,
+            "settings": {"minutes_saved_per_run": 15, "error_workflow_id": "wf_error_notifier"},
+            "nodes": [
+                {
+                    "id": "ex1",
+                    "type": "manual_trigger",
+                    "name": "Invoice Document",
+                    "x": 50,
+                    "y": 195,
+                    "config": {
+                        "payload": '{"text": "TAX INVOICE #INV-2026-881\\nSupplier: Cape Freight & Logistics (Pty) Ltd\\nSubtotal: R1,250,000.00\\nVAT (15%): R187,500.00\\nTotal Due: R1,437,500.00"}'
+                    },
+                },
+                {
+                    "id": "ex2",
+                    "type": "structured_extract",
+                    "name": "Extract & Verify (A2)",
+                    "x": 350,
+                    "y": 195,
+                    "config": {
+                        "provider": "ollama",
+                        "model": "llama3.2",
+                        "text_source": "{{ $json.text }}",
+                        "schema_fields": '[{"name": "supplier", "type": "string", "required": true}, {"name": "subtotal", "type": "number", "required": true}, {"name": "vat", "type": "number", "required": true}, {"name": "total", "type": "number", "required": true}]',
+                        "arithmetic_rules": "subtotal + vat == total\nsubtotal * 0.15 == vat",
+                        "retry_on_invalid": True,
+                        "pre_extracted_json": '{"fields": {"supplier": "Cape Freight & Logistics (Pty) Ltd", "subtotal": "R1,250,000.00", "vat": "R187,500.00", "total": "R1,437,500.00"}, "quotes": {"supplier": "Supplier: Cape Freight & Logistics (Pty) Ltd", "subtotal": "Subtotal: R1,250,000.00", "vat": "VAT (15%): R187,500.00", "total": "Total Due: R1,437,500.00"}}',
+                    },
+                },
+                {
+                    "id": "ex3",
+                    "type": "set_fields",
+                    "name": "Auto-Post to Ledger",
+                    "x": 670,
+                    "y": 90,
+                    "config": {
+                        "fields": '{"posting_status": "AUTO_POSTED", "verified_total_zar": "{{ $json.total }}", "supplier": "{{ $json.supplier }}"}',
+                        "keep_existing": False,
+                    },
+                },
+                {
+                    "id": "ex4",
+                    "type": "human_approval",
+                    "name": "Route to Human Review",
+                    "x": 670,
+                    "y": 300,
+                    "config": {
+                        "title": "Invoice Extraction Review Required",
+                        "summary": "Failed deterministic checks: {{ $json.check_reasons }}",
+                        "approver_hint": "Accounts Payable Lead",
+                    },
+                },
+            ],
+            "edges": [
+                {"id": "exe1", "source": "ex1", "sourceHandle": "main", "target": "ex2", "targetHandle": "main"},
+                {"id": "exe2", "source": "ex2", "sourceHandle": "auto", "target": "ex3", "targetHandle": "main"},
+                {"id": "exe3", "source": "ex2", "sourceHandle": "review", "target": "ex4", "targetHandle": "main"},
+            ],
+        }
+    )

@@ -34,13 +34,17 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   - Supports multipart file uploads on `/webhook/{id}`, binary HTTP downloads & uploads, **Extract from File** (PDF via `pdfplumber`, XLSX via `openpyxl`, DOCX via `python-docx`, CSV, JSON), **Convert to File** (CSV/XLSX/JSON/text), **Compress / Zip**, and inline preview/download links in the Studio Inspector (`/api/binary/{ref}`).
 - **Allowlisted CLI Tool Bridge (T1):**
   - `Run Tool (Allowlist)` executes ONLY commands declared in `tools.toml` (no shell expansion, no arbitrary free-text commands) and routes items by the exit-code governance contract: **`0 -> ok`**, **`1 -> warn`**, **`2 -> blocked`**, other/timeout -> `error`.
-- **28 Nodes (26 Built-ins + 2 Drop-in Plugins):**
+- **Unified AI Model Layer & Impact/Cost Telemetry (A1 + T3):**
+  - One provider dropdown across **Ollama (free local)**, **Gemini**, **Anthropic**, **OpenAI**, **Azure OpenAI**, and **OpenAI-compatible** gateways, recording tokens, USD cost, and latency per call into SQLite (`impact_log`) and the **Impact** dashboard modal (`GET /api/impact`).
+- **Checked Structured Extraction (A2 — Beyond n8n):**
+  - `Structured Extract (Checked)` extracts schema fields + verbatim supporting quotes from text or binary PDF/DOCX files, deterministically verifies quote grounding, normalizes currencies (`"R1,250,000.00"` = `1250000`), checks declared arithmetic rules (`subtotal + vat == total`), retries the model once with exact validation feedback on failure, and routes clean items to **`auto`** and flagged items to **`review`**.
+- **29 Nodes (27 Built-ins + 2 Drop-in Plugins):**
   - *Triggers (3):* Manual Trigger, Live HTTP Webhook (POST-only default, multipart file upload, HMAC/Bearer/Secret auth), Schedule Trigger (5-field Cron or interval)
-  - *Actions (9):* HTTP Request (JSON & binary download/upload), AI / LLM, AI Agent (Tools), Respond to Webhook, Notify (Slack/Discord), SQLite Query, Python Code (subprocess), Read / Write File (JSON/text/binary), **Run Tool (Allowlist)**
+  - *Actions (10):* HTTP Request (JSON & binary download/upload), AI / LLM (6 providers + cost telemetry), AI Agent (Tools), **Structured Extract (Checked)**, Respond to Webhook, Notify (Slack/Discord), SQLite Query, Python Code (subprocess), Read / Write File (JSON/text/binary), Run Tool (Allowlist)
   - *Logic (7):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, Wait / Resume, Human Approval
-  - *Data (7):* Set Fields, Filter Items, Split Out, Merge, **Extract from File**, **Convert to File**, **Compress / Zip**
+  - *Data (7):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip
   - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build (hot-reload via `↻`)
-- **9 Seeded Starter Workflows:**
+- **10 Seeded Starter Workflows:**
   1. *Live USD/ZAR FX Alert Pipeline*
   2. *Webhook Invoice Triage Router*
   3. *Batch Orders → Split, Filter & SQLite*
@@ -50,6 +54,7 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   7. *Error Alert Handler (E6)*
   8. *PDF Upload → Extract Text & Export CSV (E7)*
   9. *Governance: Data Quality → Mandate Check (T1)*
+  10. *Checked Invoice Extract → Auto vs Review (A2/E5)*
 
 ## Quickstart (Local Python)
 
@@ -85,7 +90,7 @@ docker compose up -d
 
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
-- **Not yet implemented (next roadmap milestones):** LiteLLM unified model layer & checked extraction (`A1–A2`), Workflow version history & git export-all (`E8`), Run history filters & replay (`E9`), Impact log (`T3`), MCP client/server (`A4`), and editor undo/redo/sticky notes (Phase 5).
+- **Not yet implemented (next roadmap milestones):** Workflow version history & git export-all (`E8`), Run history filters & replay (`E9`), Editor undo/redo, copy/paste & sticky notes (Phase 5), Data transform pack (`B2`) & Email/Graph integrations (`B3–B4`), MCP client/server (`A4`), RAG/Guardrails (`A5–A6`), and Phase 6 (Simulate mode, hash-chained audit trail, linter, Export to Python).
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

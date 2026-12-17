@@ -131,8 +131,8 @@
     pointer-events: stroke; cursor: pointer; transition: stroke 0.15s, stroke-width 0.15s;
   }
   .edge-path:hover { stroke: var(--red); stroke-width: 3.4; }
-  .edge-path.true, .edge-path.approved, .edge-path.ok { stroke: rgba(34, 197, 94, 0.75); }
-  .edge-path.warn { stroke: rgba(245, 158, 11, 0.85); }
+  .edge-path.true, .edge-path.approved, .edge-path.ok, .edge-path.auto { stroke: rgba(34, 197, 94, 0.75); }
+  .edge-path.warn, .edge-path.review { stroke: rgba(245, 158, 11, 0.85); }
   .edge-path.false, .edge-path.rejected, .edge-path.blocked { stroke: rgba(239, 68, 68, 0.78); }
   .edge-path.error { stroke: rgba(249, 115, 22, 0.85); stroke-dasharray: 6 3; }
   .edge-path.active { stroke: var(--amber-lt); stroke-width: 3; }
@@ -195,8 +195,8 @@
   .port:hover { transform: scale(1.28); border-color: var(--amber-lt); background: var(--amber); }
   .port-in { left: -7px; top: 34px; }
   .port-out { right: -7px; }
-  .port-out.true, .port-out.approved, .port-out.ok { border-color: var(--green); }
-  .port-out.warn { border-color: var(--amber); }
+  .port-out.true, .port-out.approved, .port-out.ok, .port-out.auto { border-color: var(--green); }
+  .port-out.warn, .port-out.review { border-color: var(--amber); }
   .port-out.false, .port-out.rejected, .port-out.blocked { border-color: var(--red); }
   .port-out.error { border-color: var(--orange); }
   .port-label {
@@ -337,6 +337,7 @@
     <button class="btn" id="btn-new">+ New</button>
     <button class="btn" id="btn-import">Import</button>
     <button class="btn" id="btn-export">Export</button>
+    <button class="btn" id="btn-impact">Impact</button>
     <button class="btn" id="btn-history">History</button>
     <button class="btn" id="btn-creds">Credentials</button>
     <button class="btn" id="btn-secrets">Secrets</button>
@@ -411,14 +412,18 @@
         <label>Error Workflow (auto-triggered when this flow fails)</label>
         <select id="wfs-error-wf"></select>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;">
         <div class="field">
-          <label>Max Concurrent Runs</label>
+          <label>Max Concurrent</label>
           <input id="wfs-max-conc" type="number" min="1" max="50" value="4" />
         </div>
         <div class="field">
-          <label>Run Timeout (seconds)</label>
+          <label>Timeout (s)</label>
           <input id="wfs-timeout" type="number" min="5" max="3600" value="120" />
+        </div>
+        <div class="field">
+          <label>Min Saved / Run</label>
+          <input id="wfs-mins-saved" type="number" min="0" max="600" value="0" />
         </div>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
@@ -426,6 +431,17 @@
         <button class="btn btn-primary" id="btn-save-wf-settings">Save Settings</button>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- Impact & AI Cost Dashboard Modal (T3/A1) -->
+<div class="modal-bg" id="modal-impact">
+  <div class="modal" style="width:660px;">
+    <div class="modal-head">
+      <span>Impact &amp; AI Cost Telemetry</span>
+      <button class="btn" onclick="closeModal('modal-impact')">✕</button>
+    </div>
+    <div class="modal-body" id="impact-body"></div>
   </div>
 </div>
 
@@ -647,7 +663,7 @@ function renderEdges() {
     const b = getPortCoords(e.target, 'in', 'main');
     const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     const cls = ['edge-path'];
-    if (['true', 'false', 'approved', 'rejected', 'ok', 'warn', 'blocked', 'error'].includes(e.sourceHandle)) {
+    if (['true', 'false', 'approved', 'rejected', 'ok', 'warn', 'blocked', 'auto', 'review', 'error'].includes(e.sourceHandle)) {
       cls.push(e.sourceHandle);
     }
     const tgtStatus = state.lastExec?.node_results?.[e.target]?.status;
@@ -1402,6 +1418,7 @@ document.getElementById('btn-wf-settings').onclick = () => {
     .join('');
   document.getElementById('wfs-max-conc').value = s.max_concurrency ?? 4;
   document.getElementById('wfs-timeout').value = s.run_timeout_s ?? 120;
+  document.getElementById('wfs-mins-saved').value = s.minutes_saved_per_run ?? 0;
   openModal('modal-wf-settings');
 };
 document.getElementById('btn-save-wf-settings').onclick = async () => {
@@ -1411,9 +1428,33 @@ document.getElementById('btn-save-wf-settings').onclick = async () => {
     error_workflow_id: document.getElementById('wfs-error-wf').value || '',
     max_concurrency: Number(document.getElementById('wfs-max-conc').value || 4),
     run_timeout_s: Number(document.getElementById('wfs-timeout').value || 120),
+    minutes_saved_per_run: Number(document.getElementById('wfs-mins-saved').value || 0),
   };
   closeModal('modal-wf-settings');
   await saveCurrent();
+};
+document.getElementById('btn-impact').onclick = async () => {
+  openModal('modal-impact');
+  const data = await api('/api/impact');
+  const t = data.totals;
+  const rowsHtml = data.by_workflow.length
+    ? data.by_workflow.map(w => `
+      <div class="exec-row" style="cursor:default;">
+        <div>
+          <strong>${escapeHtml(w.workflow_name)}</strong>
+          <div style="font-size:11px;color:var(--muted);">${w.runs} runs (${w.ok_runs} ok) · ${w.items_processed} items · ${w.errors_caught} exceptions caught · ${w.ai_tokens} AI tokens ($${Number(w.ai_cost_usd).toFixed(4)})</div>
+        </div>
+        <span class="node-badge badge-ok">${w.hours_saved} hrs saved</span>
+      </div>`).join('')
+    : `<div class="empty-state">No completed runs logged yet.</div>`;
+  document.getElementById('impact-body').innerHTML = `
+    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:14px;">
+      <div class="exec-row" style="flex-direction:column;align-items:flex-start;cursor:default;"><span style="font-size:10.5px;color:var(--muted);">HOURS SAVED</span><strong style="font-size:18px;color:var(--amber-lt);">${t.hours_saved}h</strong></div>
+      <div class="exec-row" style="flex-direction:column;align-items:flex-start;cursor:default;"><span style="font-size:10.5px;color:var(--muted);">EXCEPTIONS CAUGHT</span><strong style="font-size:18px;color:#4ade80;">${t.errors_caught}</strong></div>
+      <div class="exec-row" style="flex-direction:column;align-items:flex-start;cursor:default;"><span style="font-size:10.5px;color:var(--muted);">AI TOKENS</span><strong style="font-size:18px;color:var(--cyan);">${t.ai_tokens}</strong></div>
+      <div class="exec-row" style="flex-direction:column;align-items:flex-start;cursor:default;"><span style="font-size:10.5px;color:var(--muted);">AI COST (USD)</span><strong style="font-size:18px;color:#d8b4fe;">$${Number(t.ai_cost_usd).toFixed(4)}</strong></div>
+    </div>
+    ${rowsHtml}`;
 };
 document.getElementById('btn-run').onclick = runCurrent;
 document.getElementById('btn-test-node').onclick = runSingleSelectedNode;

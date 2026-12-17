@@ -260,6 +260,11 @@ def list_allowlisted_tools():
     return {"tools": list(load_tools_allowlist().values())}
 
 
+@app.get("/api/impact")
+def get_impact_dashboard():
+    return store.get_impact_summary()
+
+
 @app.get("/api/binary/{ex_id}/{filename}")
 def get_binary_attachment(ex_id: str, filename: str, download: int = 0):
     """E7: Serve binary execution attachments for preview or download."""

@@ -25,8 +25,12 @@ import httpx
 
 from flowforge.binary import resolve_binary_ref, save_binary
 from flowforge.expressions import resolve_value
+from flowforge.extract import verify_extraction
+from flowforge.llm import call_llm_unified
 from flowforge.plugins import load_plugins
 from flowforge.tools import execute_allowlisted_tool
+
+LLM_PROVIDERS = ["ollama", "gemini", "anthropic", "openai", "azure_openai", "openai_compatible"]
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent / "data" / "workspace"
 
@@ -232,12 +236,12 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "icon": "✦",
         "inputs": ["main"],
         "outputs": ["main", "error"],
-        "description": "Call Gemini or any OpenAI-compatible model with optional JSON output mode.",
+        "description": "Unified model layer (Ollama local, Gemini, Anthropic, OpenAI, Azure, OpenAI-compat) with token & cost telemetry.",
         "fields": [
-            {"name": "provider", "label": "Provider", "kind": "select", "options": ["gemini", "openai_compatible"], "default": "gemini"},
-            {"name": "model", "label": "Model", "kind": "text", "default": "gemini-2.5-flash"},
-            {"name": "api_key", "label": "API Key (use {{ $secret.GEMINI_API_KEY }})", "kind": "text", "default": "{{ $secret.GEMINI_API_KEY }}"},
-            {"name": "base_url", "label": "Base URL (OpenAI-compatible only)", "kind": "text", "default": "https://api.openai.com/v1"},
+            {"name": "provider", "label": "Provider", "kind": "select", "options": LLM_PROVIDERS, "default": "ollama"},
+            {"name": "model", "label": "Model (e.g. llama3.2, gemini-2.5-flash, claude-3-5-sonnet, gpt-4o-mini)", "kind": "text", "default": "llama3.2"},
+            {"name": "api_key", "label": "API Key (leave blank for Ollama; or {{ $secret.KEY }})", "kind": "text", "default": ""},
+            {"name": "base_url", "label": "Base URL (optional — Ollama default http://127.0.0.1:11434)", "kind": "text", "default": ""},
             {"name": "system_prompt", "label": "System prompt", "kind": "textarea", "default": "You are a concise operations assistant. Respond clearly."},
             {"name": "prompt", "label": "User prompt", "kind": "textarea", "default": "Summarize this event in one sentence: {{ $json }}"},
             {"name": "json_mode", "label": "Parse response as JSON", "kind": "boolean", "default": False},
@@ -252,15 +256,36 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "icon": "🤖",
         "inputs": ["main"],
         "outputs": ["main", "error"],
-        "description": "Autonomous tool-calling agent (http_get, python_eval, now) with step budget & structured JSON.",
+        "description": "Autonomous tool-calling agent (http_get, safe AST python_eval, now) with step budget & cost telemetry.",
         "fields": [
-            {"name": "provider", "label": "Provider", "kind": "select", "options": ["gemini", "openai_compatible"], "default": "gemini"},
-            {"name": "model", "label": "Model", "kind": "text", "default": "gemini-2.5-flash"},
-            {"name": "api_key", "label": "API Key (use {{ $secret.GEMINI_API_KEY }})", "kind": "text", "default": "{{ $secret.GEMINI_API_KEY }}"},
-            {"name": "base_url", "label": "Base URL (OpenAI-compatible only)", "kind": "text", "default": "https://api.openai.com/v1"},
+            {"name": "provider", "label": "Provider", "kind": "select", "options": LLM_PROVIDERS, "default": "ollama"},
+            {"name": "model", "label": "Model", "kind": "text", "default": "llama3.2"},
+            {"name": "api_key", "label": "API Key (blank for Ollama; or {{ $secret.KEY }})", "kind": "text", "default": ""},
+            {"name": "base_url", "label": "Base URL (optional)", "kind": "text", "default": ""},
             {"name": "goal", "label": "Agent objective (supports {{ $json... }})", "kind": "textarea", "default": "Analyze this payload and return a concise JSON decision: {{ $json }}"},
             {"name": "max_steps", "label": "Max tool steps (1-6)", "kind": "number", "default": 4},
             {"name": "allowed_domains", "label": "http_get allowed domains (comma-separated, blank = any)", "kind": "text", "default": ""},
+        ],
+    },
+    {
+        "type": "structured_extract",
+        "label": "Structured Extract (Checked)",
+        "category": "Actions",
+        "color": "#e879f9",
+        "icon": "✓",
+        "inputs": ["main"],
+        "outputs": ["auto", "review"],
+        "description": "Extract schema fields + verbatim quotes, verify quotes & arithmetic rules in code, and route to auto or review.",
+        "fields": [
+            {"name": "provider", "label": "Provider", "kind": "select", "options": LLM_PROVIDERS, "default": "ollama"},
+            {"name": "model", "label": "Model", "kind": "text", "default": "llama3.2"},
+            {"name": "api_key", "label": "API Key (blank for Ollama)", "kind": "text", "default": ""},
+            {"name": "base_url", "label": "Base URL (optional)", "kind": "text", "default": ""},
+            {"name": "text_source", "label": "Document text expression (or attaches binary.data PDF/DOCX)", "kind": "textarea", "default": "{{ $json.text }}"},
+            {"name": "schema_fields", "label": "Schema fields (JSON list)", "kind": "json", "default": '[{"name": "supplier", "type": "string", "required": true}, {"name": "subtotal", "type": "number", "required": true}, {"name": "vat", "type": "number", "required": true}, {"name": "total", "type": "number", "required": true}]'},
+            {"name": "arithmetic_rules", "label": "Arithmetic rules (one per line, e.g. subtotal + vat == total)", "kind": "textarea", "default": "subtotal + vat == total"},
+            {"name": "retry_on_invalid", "label": "Retry LLM once with failed check feedback", "kind": "boolean", "default": True},
+            {"name": "pre_extracted_json", "label": "Optional pre-extracted JSON ({fields, quotes}) to verify deterministically without LLM call", "kind": "json", "default": ""},
         ],
     },
     {
@@ -969,19 +994,25 @@ async def execute_node(
         raise ValueError(f"Unknown file_io operation: {op}")
 
     if ntype == "ai_llm":
-        provider = str(cfg.get("provider", "gemini"))
-        model = str(cfg.get("model", "gemini-2.5-flash")).strip()
-        base_url = str(cfg.get("base_url", "https://api.openai.com/v1"))
+        provider = str(cfg.get("provider", "ollama"))
+        model = str(cfg.get("model", "llama3.2")).strip()
+        base_url = str(cfg.get("base_url", ""))
         json_mode = bool(cfg.get("json_mode", False))
         out = []
-        for item in items:
-            api_key = str(resolve_value(cfg.get("api_key", ""), item, node_outputs, secrets)).strip()
-            if not api_key:
-                raise ValueError("AI / LLM node needs an API key. Add GEMINI_API_KEY in the Secrets Vault.")
-            sys_prompt = str(resolve_value(cfg.get("system_prompt", ""), item, node_outputs, secrets))
-            user_prompt = str(resolve_value(cfg.get("prompt", ""), item, node_outputs, secrets))
-            text = await _call_llm(provider, model, api_key, base_url, sys_prompt, user_prompt)
-            rec = {**item, "llm_response": text, "llm_model": model}
+        for idx, item in enumerate(items):
+            api_key = str(_res(cfg.get("api_key", ""), item, idx, "api_key")).strip()
+            sys_prompt = str(_res(cfg.get("system_prompt", ""), item, idx, "system_prompt"))
+            user_prompt = str(_res(cfg.get("prompt", ""), item, idx, "prompt"))
+            res_llm = await call_llm_unified(
+                provider=provider,
+                model=model,
+                user_prompt=user_prompt,
+                system_prompt=sys_prompt,
+                api_key=api_key,
+                base_url=base_url,
+            )
+            text = res_llm["text"]
+            rec = {**item, "llm_response": text, "llm_model": model, "llm_provider": provider, "llm_usage": res_llm["usage"]}
             if json_mode:
                 cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.I)
                 rec["llm_json"] = json.loads(cleaned)
@@ -989,9 +1020,9 @@ async def execute_node(
         return {"main": out}
 
     if ntype == "ai_agent":
-        provider = str(cfg.get("provider", "gemini"))
-        model = str(cfg.get("model", "gemini-2.5-flash")).strip()
-        base_url = str(cfg.get("base_url", "https://api.openai.com/v1"))
+        provider = str(cfg.get("provider", "ollama"))
+        model = str(cfg.get("model", "llama3.2")).strip()
+        base_url = str(cfg.get("base_url", ""))
         max_steps = max(1, min(int(cfg.get("max_steps") or 4), 6))
         raw_domains = str(cfg.get("allowed_domains") or "").strip()
         allowed_domains = {d.strip().lower() for d in raw_domains.split(",") if d.strip()} if raw_domains else set()
@@ -1003,14 +1034,27 @@ async def execute_node(
         out = []
         for idx, item in enumerate(items):
             api_key = str(_res(cfg.get("api_key", ""), item, idx, "api_key")).strip()
-            if not api_key:
-                raise ValueError("AI Agent node needs an API key. Add GEMINI_API_KEY in the Secrets Vault.")
             goal = str(_res(cfg.get("goal", ""), item, idx, "goal"))
             transcript = [f"Objective: {goal}"]
             tool_log: list[dict[str, Any]] = []
             final_ans: Any = None
+            tot_usage = {"provider": provider, "model": model, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": 0.0, "latency_ms": 0.0}
             for step in range(max_steps):
-                reply = await _call_llm(provider, model, api_key, base_url, agent_sys, "\n\n".join(transcript))
+                r_llm = await call_llm_unified(
+                    provider=provider,
+                    model=model,
+                    user_prompt="\n\n".join(transcript),
+                    system_prompt=agent_sys,
+                    api_key=api_key,
+                    base_url=base_url,
+                )
+                u = r_llm["usage"]
+                tot_usage["prompt_tokens"] += u["prompt_tokens"]
+                tot_usage["completion_tokens"] += u["completion_tokens"]
+                tot_usage["total_tokens"] += u["total_tokens"]
+                tot_usage["cost_usd"] = round(tot_usage["cost_usd"] + u["cost_usd"], 6)
+                tot_usage["latency_ms"] = round(tot_usage["latency_ms"] + u["latency_ms"], 1)
+                reply = r_llm["text"]
                 cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", reply.strip(), flags=re.I)
                 try:
                     parsed = json.loads(cleaned)
@@ -1026,21 +1070,139 @@ async def execute_node(
                 elif tname == "python_eval":
                     obs = str(safe_eval_arithmetic(str(parsed.get("expr", ""))))
                 elif tname == "http_get" and parsed.get("url"):
-                    u = str(parsed["url"])
+                    u_str = str(parsed["url"])
                     if allowed_domains:
-                        host = (urlparse(u).hostname or "").lower()
+                        host = (urlparse(u_str).hostname or "").lower()
                         if host not in allowed_domains:
                             raise ValueError(f"http_get blocked: host '{host}' not in allowed_domains")
                     async with httpx.AsyncClient(timeout=15.0) as client:
-                        r = await client.get(u)
+                        r = await client.get(u_str)
                         obs = r.text[:1500]
                 else:
                     final_ans = parsed
                     break
                 tool_log.append({"step": step + 1, "tool": tname, "observation": obs[:400]})
                 transcript.append(f"Assistant called {tname}. Observation: {obs}")
-            out.append({**item, "agent_output": final_ans, "agent_steps": tool_log, "llm_model": model})
+            out.append({**item, "agent_output": final_ans, "agent_steps": tool_log, "llm_model": model, "llm_usage": tot_usage})
         return {"main": out}
+
+    if ntype == "structured_extract":
+        provider = str(cfg.get("provider", "ollama"))
+        model = str(cfg.get("model", "llama3.2")).strip()
+        base_url = str(cfg.get("base_url", ""))
+        schema_fields = _parse_json_or(cfg.get("schema_fields", "[]"), [])
+        rules_raw = str(cfg.get("arithmetic_rules") or "")
+        rules = [line.strip() for line in re.split(r"[\n;]+", rules_raw) if line.strip()]
+        retry_invalid = bool(cfg.get("retry_on_invalid", True))
+        auto_items: list[dict[str, Any]] = []
+        review_items: list[dict[str, Any]] = []
+
+        for idx, item in enumerate(items):
+            # Resolve source text from expression OR attached binary PDF/DOCX/TXT
+            src_text = str(_res(cfg.get("text_source", "{{ $json.text }}"), item, idx, "text_source") or "").strip()
+            if (not src_text or src_text == "None") and isinstance(item.get("binary"), dict) and item["binary"].get("data"):
+                bmeta = item["binary"]["data"]
+                bpath = resolve_binary_ref(bmeta["ref"])
+                ext = Path(bmeta.get("file_name") or bpath.name).suffix.lower()
+                if ext == ".pdf":
+                    import pdfplumber
+
+                    with pdfplumber.open(bpath) as pdf:
+                        src_text = "\n\n".join((p.extract_text() or "").strip() for p in pdf.pages)
+                elif ext == ".docx":
+                    import docx
+
+                    src_text = "\n".join(p.text for p in docx.Document(str(bpath)).paragraphs if p.text.strip())
+                else:
+                    src_text = bpath.read_text(encoding="utf-8", errors="replace")
+
+            pre_raw = cfg.get("pre_extracted_json", "")
+            tot_usage = {"provider": provider, "model": model, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": 0.0, "latency_ms": 0.0}
+            attempts_used = 0
+            verified: dict[str, Any] | None = None
+
+            if isinstance(pre_raw, str) and pre_raw.strip():
+                pre_resolved = _res(_parse_json_or(pre_raw, {}), item, idx, "pre_extracted_json")
+                verified = verify_extraction(
+                    src_text,
+                    pre_resolved.get("fields") or pre_resolved,
+                    pre_resolved.get("quotes") or {},
+                    schema_fields,
+                    rules,
+                )
+            elif isinstance(pre_raw, dict) and pre_raw:
+                verified = verify_extraction(
+                    src_text,
+                    pre_raw.get("fields") or pre_raw,
+                    pre_raw.get("quotes") or {},
+                    schema_fields,
+                    rules,
+                )
+            else:
+                api_key = str(_res(cfg.get("api_key", ""), item, idx, "api_key")).strip()
+                sys_prompt = (
+                    "You are a strict document extraction engine. Return ONLY valid JSON with two keys: "
+                    '{"fields": {<field_name>: <value>}, "quotes": {<field_name>: "<exact verbatim quote from source text>"}}. '
+                    "Every extracted field MUST have an exact verbatim quote copied from the source text."
+                )
+                base_prompt = (
+                    f"Schema fields: {json.dumps(schema_fields)}\n"
+                    f"Arithmetic rules: {json.dumps(rules)}\n\n"
+                    f"Source document:\n{src_text}"
+                )
+                feedback = ""
+                max_tries = 2 if retry_invalid else 1
+                for attempt in range(max_tries):
+                    attempts_used = attempt + 1
+                    prompt = base_prompt if not feedback else f"{base_prompt}\n\nPrevious extraction failed validation:\n{feedback}\nFix these exact issues and return ONLY valid JSON."
+                    r_llm = await call_llm_unified(
+                        provider=provider,
+                        model=model,
+                        user_prompt=prompt,
+                        system_prompt=sys_prompt,
+                        api_key=api_key,
+                        base_url=base_url,
+                    )
+                    u = r_llm["usage"]
+                    tot_usage["prompt_tokens"] += u["prompt_tokens"]
+                    tot_usage["completion_tokens"] += u["completion_tokens"]
+                    tot_usage["total_tokens"] += u["total_tokens"]
+                    tot_usage["cost_usd"] = round(tot_usage["cost_usd"] + u["cost_usd"], 6)
+                    tot_usage["latency_ms"] = round(tot_usage["latency_ms"] + u["latency_ms"], 1)
+                    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", r_llm["text"].strip(), flags=re.I)
+                    try:
+                        parsed = json.loads(cleaned)
+                        extracted_fields = parsed.get("fields") if isinstance(parsed.get("fields"), dict) else parsed
+                        extracted_quotes = parsed.get("quotes") if isinstance(parsed.get("quotes"), dict) else {}
+                        verified = verify_extraction(src_text, extracted_fields, extracted_quotes, schema_fields, rules)
+                    except ValueError as exc:
+                        verified = {
+                            "passed": False,
+                            "port": "review",
+                            "reasons": [f"Model returned invalid JSON: {exc}"],
+                            "fields": {},
+                            "quotes": {},
+                        }
+                    if verified["passed"]:
+                        break
+                    feedback = "; ".join(verified["reasons"])
+
+            assert verified is not None
+            out_rec = {
+                **item,
+                **verified["fields"],
+                "extracted_fields": verified["fields"],
+                "quotes": verified["quotes"],
+                "checks_passed": verified["passed"],
+                "check_reasons": verified["reasons"],
+                "extraction_attempts": attempts_used,
+                "llm_usage": tot_usage,
+            }
+            if verified["port"] == "auto":
+                auto_items.append(out_rec)
+            else:
+                review_items.append(out_rec)
+        return {"auto": auto_items, "review": review_items}
 
     if ntype == "sub_workflow":
         if depth >= 5:

@@ -76,6 +76,22 @@ CREATE TABLE IF NOT EXISTS waits (
 );
 CREATE INDEX IF NOT EXISTS idx_waits_status ON waits (status, resume_at);
 
+CREATE TABLE IF NOT EXISTS impact_log (
+    execution_id         TEXT PRIMARY KEY,
+    workflow_id          TEXT NOT NULL,
+    workflow_name        TEXT NOT NULL,
+    status               TEXT NOT NULL,
+    items_processed      INTEGER NOT NULL DEFAULT 0,
+    errors_caught        INTEGER NOT NULL DEFAULT 0,
+    ai_prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    ai_completion_tokens INTEGER NOT NULL DEFAULT 0,
+    ai_cost_usd          REAL NOT NULL DEFAULT 0.0,
+    ai_latency_ms        REAL NOT NULL DEFAULT 0.0,
+    minutes_saved        REAL NOT NULL DEFAULT 0.0,
+    recorded_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_impact_wf ON impact_log (workflow_id, recorded_at DESC);
+
 CREATE TABLE IF NOT EXISTS secrets (
     key        TEXT PRIMARY KEY,
     value_b64  TEXT NOT NULL,
@@ -244,7 +260,92 @@ class Store:
                 ),
             )
             conn.commit()
+        if out.get("status") in ("success", "error"):
+            self._record_impact(out)
         return out
+
+    def _record_impact(self, ex: dict[str, Any]) -> None:
+        wf = self.get_workflow(ex["workflow_id"])
+        mins_saved = float(((wf or {}).get("settings") or {}).get("minutes_saved_per_run") or 0.0)
+        if ex.get("status") != "success":
+            mins_saved = 0.0
+        items_proc = 0
+        errors_caught = 0
+        prompt_toks = 0
+        comp_toks = 0
+        cost_usd = 0.0
+        ai_lat = 0.0
+        for r in (ex.get("node_results") or {}).values():
+            if r.get("status") == "handled_error":
+                errors_caught += 1
+            outs = r.get("outputs") or {}
+            if outs.get("blocked") or outs.get("review"):
+                errors_caught += len(outs.get("blocked") or []) + len(outs.get("review") or [])
+            for plist in outs.values():
+                if not isinstance(plist, list):
+                    continue
+                items_proc += len(plist)
+                for it in plist:
+                    if isinstance(it, dict) and isinstance(it.get("llm_usage"), dict):
+                        u = it["llm_usage"]
+                        prompt_toks += int(u.get("prompt_tokens") or 0)
+                        comp_toks += int(u.get("completion_tokens") or 0)
+                        cost_usd += float(u.get("cost_usd") or 0.0)
+                        ai_lat += float(u.get("latency_ms") or 0.0)
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO impact_log
+                    (execution_id, workflow_id, workflow_name, status, items_processed, errors_caught,
+                     ai_prompt_tokens, ai_completion_tokens, ai_cost_usd, ai_latency_ms, minutes_saved, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ex["id"],
+                    ex["workflow_id"],
+                    ex["workflow_name"],
+                    ex["status"],
+                    items_proc,
+                    errors_caught,
+                    prompt_toks,
+                    comp_toks,
+                    round(cost_usd, 6),
+                    round(ai_lat, 1),
+                    mins_saved,
+                    _now(),
+                ),
+            )
+
+    def get_impact_summary(self) -> dict[str, Any]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    workflow_id,
+                    workflow_name,
+                    COUNT(*) AS runs,
+                    SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS ok_runs,
+                    SUM(items_processed) AS items_processed,
+                    SUM(errors_caught) AS errors_caught,
+                    SUM(ai_prompt_tokens + ai_completion_tokens) AS ai_tokens,
+                    ROUND(SUM(ai_cost_usd), 6) AS ai_cost_usd,
+                    ROUND(SUM(minutes_saved) / 60.0, 2) AS hours_saved
+                FROM impact_log
+                GROUP BY workflow_id, workflow_name
+                ORDER BY hours_saved DESC, runs DESC
+                """
+            ).fetchall()
+            per_wf = [dict(r) for r in rows]
+            totals = {
+                "runs": sum(r["runs"] for r in per_wf),
+                "ok_runs": sum(r["ok_runs"] for r in per_wf),
+                "items_processed": sum(r["items_processed"] for r in per_wf),
+                "errors_caught": sum(r["errors_caught"] for r in per_wf),
+                "ai_tokens": sum(r["ai_tokens"] for r in per_wf),
+                "ai_cost_usd": round(sum(r["ai_cost_usd"] for r in per_wf), 6),
+                "hours_saved": round(sum(r["hours_saved"] for r in per_wf), 2),
+            }
+            return {"totals": totals, "by_workflow": per_wf}
 
     # --- Durable SQLite Job Queue (E3) ---
     def enqueue_job(

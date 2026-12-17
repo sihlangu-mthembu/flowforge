@@ -248,11 +248,13 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
             seed_if_empty(server.store)
             try:
                 with TestClient(server.app) as client:
-                    # 44 built-ins + 2 drop-in plugins = 46 nodes
+                    # 46 built-ins + 2 drop-in plugins = 48 nodes
                     r = client.get("/api/nodes")
                     self.assertEqual(r.status_code, 200)
                     nodes = r.json()["nodes"]
-                    self.assertEqual(len(nodes), 46)
+                    self.assertEqual(len(nodes), 48)
+                    self.assertIn("guardrails", {n["type"] for n in nodes})
+                    self.assertIn("mcp_client", {n["type"] for n in nodes})
                     self.assertIn("structured_extract", {n["type"] for n in nodes})
                     self.assertIn("compare_datasets", {n["type"] for n in nodes})
                     self.assertIn("smtp_send", {n["type"] for n in nodes})
@@ -261,8 +263,8 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
                     self.assertIn("plugin_rss_feed", {n["type"] for n in nodes})
 
                     # Health + Plugin hot-reload
-                    self.assertEqual(client.get("/api/health").json()["nodes"], 46)
-                    self.assertEqual(client.post("/api/plugins/reload").json()["count"], 46)
+                    self.assertEqual(client.get("/api/health").json()["nodes"], 48)
+                    self.assertEqual(client.post("/api/plugins/reload").json()["count"], 48)
 
                     # Typed Credentials CRUD + Header Injection (Bearer, Basic, API Key)
                     c1 = client.post("/api/credentials", json={"name": "Stripe", "kind": "bearer", "data": {"token": "tok_live_999"}})

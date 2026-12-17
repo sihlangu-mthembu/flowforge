@@ -29,8 +29,10 @@ from pydantic import BaseModel
 import flowforge.nodes as ff_nodes
 from flowforge.binary import resolve_binary_ref, save_binary
 from flowforge.engine import TRIGGER_TYPES, maybe_trigger_error_workflow, run_single_node, run_workflow
+from flowforge.exporter import export_workflow_to_python
 from flowforge.expressions import ExpressionError, resolve_value
 from flowforge.importer import import_n8n_workflow
+from flowforge.linter import lint_workflow
 from flowforge.queue import JobQueue
 from flowforge.seed import seed_if_empty
 from flowforge.storage import DEFAULT_DB, Store
@@ -270,6 +272,32 @@ def get_impact_dashboard():
     return store.get_impact_summary()
 
 
+@app.get("/api/audit/verify")
+def verify_audit_chain_endpoint():
+    return store.verify_audit_chain()
+
+
+@app.get("/api/workflows/{wf_id}/lint")
+def lint_workflow_endpoint(wf_id: str):
+    wf = store.get_workflow(wf_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    return lint_workflow(wf)
+
+
+@app.get("/api/workflows/{wf_id}/export-python", response_class=PlainTextResponse)
+def export_workflow_python_endpoint(wf_id: str):
+    wf = store.get_workflow(wf_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    code = export_workflow_to_python(wf)
+    return PlainTextResponse(
+        code,
+        media_type="text/x-python",
+        headers={"Content-Disposition": f'attachment; filename="{wf_id}.py"'},
+    )
+
+
 @app.get("/api/binary/{ex_id}/{filename}")
 def get_binary_attachment(ex_id: str, filename: str, download: int = 0):
     """E7: Serve binary execution attachments for preview or download."""
@@ -365,20 +393,24 @@ async def run_workflow_endpoint(wf_id: str, request: Request):
     if not wf:
         raise HTTPException(status_code=404, detail="Workflow not found")
     trigger_payload = None
+    simulate = False
     try:
         body = await request.json()
-        if isinstance(body, dict) and "payload" in body:
-            trigger_payload = body["payload"]
+        if isinstance(body, dict):
+            if "payload" in body:
+                trigger_payload = body["payload"]
+            simulate = bool(body.get("simulate", False))
     except Exception:
         pass
     run_timeout = (wf.get("settings") or {}).get("run_timeout_s")
     rec = await run_workflow(
         wf,
         store.get_secrets_map(),
-        trigger_type="manual",
+        trigger_type="simulate" if simulate else "manual",
         trigger_payload=trigger_payload,
         store=store,
         run_timeout_s=float(run_timeout) if run_timeout else None,
+        simulate=simulate,
     )
     saved = store.save_execution(rec)
     if saved["status"] == "error":
@@ -393,10 +425,13 @@ async def run_workflow_stream_endpoint(wf_id: str, request: Request):
     if not wf:
         raise HTTPException(status_code=404, detail="Workflow not found")
     trigger_payload = None
+    simulate = False
     try:
         body = await request.json()
-        if isinstance(body, dict) and "payload" in body:
-            trigger_payload = body["payload"]
+        if isinstance(body, dict):
+            if "payload" in body:
+                trigger_payload = body["payload"]
+            simulate = bool(body.get("simulate", False))
     except Exception:
         pass
 
@@ -414,12 +449,13 @@ async def run_workflow_stream_endpoint(wf_id: str, request: Request):
             rec = await run_workflow(
                 wf,
                 store.get_secrets_map(),
-                trigger_type="manual",
+                trigger_type="simulate" if simulate else "manual",
                 trigger_payload=trigger_payload,
                 store=store,
                 on_event=on_event,
                 execution_id=ex_id,
                 run_timeout_s=float(run_timeout) if run_timeout else None,
+                simulate=simulate,
             )
             saved = store.save_execution(rec)
             if saved["status"] == "error":
@@ -996,6 +1032,66 @@ async def webhook_receiver(wf_id: str, request: Request):
     if isinstance(resp_body, (dict, list, bool, int, float)) or resp_body is None:
         return JSONResponse(resp_body, status_code=status_code, headers=resp_headers)
     return PlainTextResponse(str(resp_body), status_code=status_code, headers=resp_headers)
+
+
+# --- A4: Model Context Protocol (MCP) JSON-RPC 2.0 Server Endpoint ---
+@app.post("/mcp")
+async def mcp_server_endpoint(request: Request):
+    """Expose FlowForge workflows as callable MCP tools for Claude Desktop or any MCP client."""
+    try:
+        req = await request.json()
+    except Exception:
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, status_code=400)
+
+    rpc_id = req.get("id")
+    method = str(req.get("method") or "")
+    params = req.get("params") or {}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": {"name": "FlowForge", "version": "1.2.0"},
+                "capabilities": {"tools": {}},
+            },
+        }
+
+    if method == "tools/list":
+        tools = []
+        for wf in store.list_workflows():
+            tools.append({
+                "name": wf["id"],
+                "description": f"{wf['name']} — {wf.get('description') or 'FlowForge workflow'}",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": True},
+            })
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": tools}}
+
+    if method == "tools/call":
+        wf_id = str(params.get("name") or "").strip()
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        wf = store.get_workflow(wf_id)
+        if not wf:
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": f"Workflow tool not found: {wf_id}"}}
+        rec = await run_workflow(
+            wf,
+            store.get_secrets_map(),
+            trigger_type="mcp",
+            trigger_payload=args if args else None,
+            store=store,
+        )
+        saved = store.save_execution(rec)
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "isError": saved["status"] != "success",
+                "content": [{"type": "text", "text": json.dumps(saved, indent=2)}],
+            },
+        }
+
+    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
 if __name__ == "__main__":

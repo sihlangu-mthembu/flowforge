@@ -87,6 +87,7 @@ async def run_workflow(
     resume_state: dict[str, Any] | None = None,
     retry_from_node_id: str | None = None,
     prior_node_results: dict[str, dict[str, Any]] | None = None,
+    simulate: bool = False,
 ) -> dict[str, Any]:
     """Execute a DAG via per-node async futures, supporting E5 pause/resume and E6 retry-from-node."""
     ex_id = str(execution_id or f"ex_{uuid.uuid4().hex[:10]}")
@@ -204,6 +205,7 @@ async def run_workflow(
                 workflow=workflow,
                 execution_id=ex_id,
                 webhook_response_cb=_on_wh_response,
+                simulate=simulate,
             )
             if node_timeout is not None and node["type"] != "code_python":
                 return await asyncio.wait_for(coro, timeout=node_timeout)
@@ -478,6 +480,7 @@ async def run_workflow(
         "workflow_name": workflow.get("name", "Untitled"),
         "trigger_type": trigger_type,
         "trigger_payload": trigger_payload,
+        "simulated": simulate,
         "status": status,
         "error": err_summary,
         "started_at": started_at,

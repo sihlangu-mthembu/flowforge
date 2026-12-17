@@ -44,26 +44,21 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
 - **Workable Run History & Studio Ergonomics (E9 + Phase 5):**
   - Filter execution history by workflow, status, trigger type, and date; **↻ Replay** any past run with its original trigger payload; automatic 1 MB per-node stored data cap with truncation note; retention pruning by `keep` or `older_than_days`.
   - Inspector output viewer toggles between **JSON**, **Table**, and clickable **Schema** views; canvas includes **Undo/Redo** (`Ctrl+Z`/`Ctrl+Y`), **Copy/Paste/Duplicate** (`Ctrl+C`/`Ctrl+V`/`Ctrl+D`), draggable **Sticky Notes** (`+ Note`), **Quick Node Palette** (`Ctrl+K`), and **item counts on edges**.
-- **46 Nodes (44 Built-ins + 2 Drop-in Plugins):**
-  - *Triggers (3):* Manual Trigger, Live HTTP Webhook (POST-only default, multipart file upload, HMAC/Bearer/Secret auth), Schedule Trigger (5-field Cron or interval)
-  - *Actions (12):* HTTP Request (JSON & binary download/upload), AI / LLM (6 providers + cost telemetry), AI Agent (Tools), Structured Extract (Checked), Respond to Webhook, Notify (Slack/Discord), **Send Email (SMTP)**, **Database Query (Read-Only Guard)**, SQLite Query, Python Code (subprocess), Read / Write File (JSON/text/binary), Run Tool (Allowlist)
-  - *Logic (9):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, Wait / Resume, Human Approval, **No Operation**, **Stop and Error**
-  - *Data (20):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, **Aggregate**, **Summarize**, **Sort**, **Limit**, **Remove Duplicates**, **Rename Keys**, **Compare Datasets**, **Date & Time**, **Crypto / Hash**, **HTML Extract**, **XML ↔ JSON**, **Markdown ↔ HTML**, **Edit Image (Pillow)**
-  - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build (hot-reload via `↻`)
-- **Credentials Vault with Test & OAuth2 PKCE (B4):**
-  - Fernet-encrypted `bearer`, `basic`, `api_key_header`, `oauth2` (full Authorization Code + PKCE `S256` at `/oauth/start/{id}` -> `/oauth/callback` + auto-refresh), and `smtp`, with a 1-click **Test** button (`POST /api/credentials/{id}/test`).
-- **11 Seeded Starter Workflows:**
-  1. *Live USD/ZAR FX Alert Pipeline*
-  2. *Webhook Invoice Triage Router*
-  3. *Batch Orders → Split, Filter & SQLite*
-  4. *Parallel + Error Port + Sub-Workflow + Plugin*
-  5. *Quote API — Expressions & Custom 201 Reply (E1/E4)*
-  6. *Four-Eyes Payment Approval (E5)*
-  7. *Error Alert Handler (E6)*
-  8. *PDF Upload → Extract Text & Export CSV (E7)*
-  9. *Governance: Data Quality → Mandate Check (T1)*
-  10. *Checked Invoice Extract → Auto vs Review (A2/E5)*
-  11. *Reconcile & Summarize Datasets (B2)*
+- **Guardrails & POPIA Compliance (A6) + MCP Both Ways (A4):**
+  - `Guardrails (PII / Policy)` detects & masks South African 13-digit ID numbers (Luhn + `YYMMDD` validated), emails, phone numbers, and bank accounts, blocks prompt injection attempts, enforces blocklists/disclaimers, and routes across **`pass` / `flag` / `block`**.
+  - **MCP Server (`POST /mcp`, JSON-RPC 2.0):** Exposes FlowForge workflows as callable MCP tools (`initialize`, `tools/list`, `tools/call`) for Claude Desktop or any MCP client, paired with an **`MCP Client`** node.
+- **Beyond n8n — Governance & Zero Lock-In (Phase 6):**
+  - **🧪 Simulate Mode:** Toggle dry-run (`🧪 Sim` or `cli.py run --simulate`) to intercept all side-effect nodes (HTTP POST/PUT/DELETE, email, notify, file/SQL writes, side-effect tools) and inspect exactly what would happen without sending anything.
+  - **🔐 Tamper-Evident Audit Hash Chain:** Every persisted execution is SHA-256 hash-chained from `GENESIS`; `cli.py verify` / `GET /api/audit/verify` proves no historical execution or approval was altered.
+  - **🔍 Workflow Linter (`cli.py lint` / `GET /api/workflows/{id}/lint`):** Flags hardcoded secrets, pinned demo data in active workflows, unapproved AI external sends, missing error handling, and disallowed HTTP hosts.
+  - **🐍 Export to Standalone Python (`cli.py export-python` / `GET /api/workflows/{id}/export-python`):** Generates a clean, zero-FlowForge-dependency `asyncio` Python script runnable in cron, Lambda, or Step Functions.
+- **48 Nodes (46 Built-ins + 2 Drop-in Plugins):**
+  - *Triggers (3):* Manual Trigger, Live HTTP Webhook, Schedule Trigger
+  - *Actions (13):* HTTP Request, AI / LLM, AI Agent (Tools), Structured Extract (Checked), Respond to Webhook, Notify, Send Email (SMTP), Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), **MCP Client**
+  - *Logic (10):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, Wait / Resume, Human Approval, **Guardrails (PII / Policy)**, No Operation, Stop and Error
+  - *Data (20):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, Aggregate, Summarize, Sort, Limit, Remove Duplicates, Rename Keys, Compare Datasets, Date & Time, Crypto / Hash, HTML Extract, XML ↔ JSON, Markdown ↔ HTML, Edit Image (Pillow)
+  - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build
+- **12 Seeded Starter Workflows** (including *POPIA Guardrails: SA ID Luhn & Injection Gate (A6)*).
 
 ## Quickstart (Local Python)
 
@@ -83,6 +78,10 @@ Open **`http://localhost:8600`** and click **▶ Run** (or `Ctrl+Enter`).
 & ".\.venv\Scripts\python.exe" cli.py list
 & ".\.venv\Scripts\python.exe" cli.py run wf_resilient_parallel
 & ".\.venv\Scripts\python.exe" cli.py export wf_fx_monitor -o fx.json
+& ".\.venv\Scripts\python.exe" cli.py run wf_resilient_parallel --simulate
+& ".\.venv\Scripts\python.exe" cli.py lint
+& ".\.venv\Scripts\python.exe" cli.py verify
+& ".\.venv\Scripts\python.exe" cli.py export-python wf_fx_monitor -o fx_standalone.py
 & ".\.venv\Scripts\python.exe" cli.py export-all ./workflows
 & ".\.venv\Scripts\python.exe" cli.py import-all ./workflows
 & ".\.venv\Scripts\python.exe" cli.py import my_n8n_export.json
@@ -101,7 +100,7 @@ docker compose up -d
 
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
-- **Not yet implemented (next roadmap milestones):** Microsoft Graph / Google / SFTP / S3 integrations (`B3` remaining), OpenAPI node generator (`B1`), MCP client/server (`A4`), RAG & Guardrails (`A5–A6`), Workflow Evals & NL Draft Generator (`A7–A8`), and Phase 6 (Typed contracts, Simulate mode, hash-chained audit trail, linter, Export to Python).
+- **Not yet implemented (optional future expansions):** OpenAPI auto-node generator (`B1`), Microsoft Graph / Google / SFTP / S3 provider SDK wrappers (`B3`), Local RAG vector store (`A5`), Workflow eval suite (`A7`), and NL-to-workflow draft generator (`A8`).
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

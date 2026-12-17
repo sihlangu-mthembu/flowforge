@@ -26,10 +26,11 @@ import httpx
 from flowforge.binary import resolve_binary_ref, save_binary
 from flowforge.expressions import resolve_value
 from flowforge.extract import verify_extraction
+from flowforge.guardrails import GUARDRAILS_NODE_SPEC, execute_guardrails_node
 from flowforge.integrations import INTEGRATION_NODE_SPECS, INTEGRATION_TYPES, execute_integration_node
 from flowforge.llm import call_llm_unified
 from flowforge.plugins import load_plugins
-from flowforge.tools import execute_allowlisted_tool
+from flowforge.tools import execute_allowlisted_tool, load_tools_allowlist
 from flowforge.transforms import TRANSFORM_NODE_SPECS, TRANSFORM_TYPES, execute_transform_node
 
 LLM_PROVIDERS = ["ollama", "gemini", "anthropic", "openai", "azure_openai", "openai_compatible"]
@@ -381,6 +382,22 @@ BUILTIN_NODES: list[dict[str, Any]] = [
             {"name": "timeout_s", "label": "Timeout override (seconds)", "kind": "number", "default": 30},
         ],
     },
+    {
+        "type": "mcp_client",
+        "label": "MCP Client (Tools)",
+        "category": "Actions",
+        "color": "#38bdf8",
+        "icon": "🔌",
+        "inputs": ["main"],
+        "outputs": ["main", "error"],
+        "description": "Connect to an MCP JSON-RPC HTTP server to list available tools or invoke a tool.",
+        "fields": [
+            {"name": "server_url", "label": "MCP Server URL (e.g. http://127.0.0.1:8600/mcp)", "kind": "text", "default": "http://127.0.0.1:8600/mcp"},
+            {"name": "operation", "label": "Operation", "kind": "select", "options": ["list_tools", "call_tool"], "default": "list_tools"},
+            {"name": "tool_name", "label": "Tool name (for call_tool)", "kind": "text", "default": ""},
+            {"name": "arguments", "label": "Tool arguments JSON (for call_tool)", "kind": "json", "default": "{}"},
+        ],
+    },
     # --- Logic & Flow Control ---
     {
         "type": "if_branch",
@@ -592,14 +609,14 @@ BUILTIN_NODES: list[dict[str, Any]] = [
 ]
 
 _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
-NODE_CATALOG: list[dict[str, Any]] = BUILTIN_NODES + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+NODE_CATALOG: list[dict[str, Any]] = BUILTIN_NODES + [GUARDRAILS_NODE_SPEC] + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
 NODE_BY_TYPE: dict[str, dict[str, Any]] = {n["type"]: n for n in NODE_CATALOG}
 
 
 def reload_plugins() -> list[dict[str, Any]]:
     global _PLUGIN_SPECS, _PLUGIN_HANDLERS, NODE_CATALOG, NODE_BY_TYPE
     _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
-    NODE_CATALOG = BUILTIN_NODES + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+    NODE_CATALOG = BUILTIN_NODES + [GUARDRAILS_NODE_SPEC] + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
     NODE_BY_TYPE = {n["type"]: n for n in NODE_CATALOG}
     return NODE_CATALOG
 
@@ -717,6 +734,7 @@ async def execute_node(
     workflow: dict[str, Any] | None = None,
     execution_id: str = "",
     webhook_response_cb: Any = None,
+    simulate: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Execute one node (built-in or plugin) and return {output_port: [items...]}."""
     ntype = node["type"]
@@ -734,6 +752,92 @@ async def execute_node(
             execution_id=execution_id,
             field_name=field_name,
         )
+
+    # P6.1: Simulate Mode — intercept side-effect nodes without sending/writing anything!
+    if simulate:
+        if ntype == "http_request" and str(cfg.get("method", "GET")).upper() in ("POST", "PUT", "PATCH", "DELETE"):
+            method = str(cfg.get("method", "POST")).upper()
+            return {
+                "main": [
+                    {
+                        **it,
+                        "simulated": True,
+                        "would_do": f"HTTP {method}",
+                        "url": str(_res(cfg.get("url", ""), it, idx, "url")),
+                        "body": _res(cfg.get("body", ""), it, idx, "body"),
+                    }
+                    for idx, it in enumerate(items)
+                ]
+            }
+        if ntype == "notify_webhook":
+            return {
+                "main": [
+                    {
+                        **it,
+                        "simulated": True,
+                        "would_do": f"Notify ({cfg.get('channel', 'discord')})",
+                        "message": str(_res(cfg.get("message", ""), it, idx, "message")),
+                    }
+                    for idx, it in enumerate(items)
+                ]
+            }
+        if ntype == "smtp_send":
+            return {
+                "main": [
+                    {
+                        **it,
+                        "simulated": True,
+                        "would_do": "Send SMTP Email",
+                        "to": str(_res(cfg.get("to_addr", ""), it, idx, "to_addr")),
+                        "subject": str(_res(cfg.get("subject", ""), it, idx, "subject")),
+                        "body": str(_res(cfg.get("body", ""), it, idx, "body")),
+                    }
+                    for idx, it in enumerate(items)
+                ]
+            }
+        if ntype == "file_io" and str(cfg.get("operation", "write_json")) in ("write_json", "append_line", "write_binary"):
+            return {
+                "main": [
+                    {
+                        "simulated": True,
+                        "would_do": f"File {cfg.get('operation', 'write_json')}",
+                        "filename": str(_res(cfg.get("filename", "output.json"), items[0] if items else {}, 0, "filename")),
+                        "item_count": len(items),
+                    }
+                ]
+            }
+        if ntype in ("sql_query", "db_query"):
+            q = str(cfg.get("query") or "").strip()
+            if not q.lstrip().upper().startswith(("SELECT", "PRAGMA", "WITH")):
+                return {"main": [{"simulated": True, "would_do": "SQL write", "query": q, "item_count": len(items)}]}
+        if ntype == "run_tool":
+            tname = str(cfg.get("tool_name") or "").strip()
+            tspec = load_tools_allowlist().get(tname)
+            if tspec and tspec.get("side_effects"):
+                return {"ok": [{"simulated": True, "would_do": f"Run side-effect tool '{tname}'", "tool": tname}]}
+
+    if ntype == "guardrails":
+        return execute_guardrails_node(node, items, node_outputs, secrets, workflow=workflow, execution_id=execution_id)
+
+    if ntype == "mcp_client":
+        server_url = str(cfg.get("server_url") or "http://127.0.0.1:8600/mcp").strip()
+        op = str(cfg.get("operation") or "list_tools")
+        out = []
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for idx, it in enumerate(items):
+                if op == "list_tools":
+                    rpc = {"jsonrpc": "2.0", "id": idx + 1, "method": "tools/list", "params": {}}
+                else:
+                    tname = str(_res(cfg.get("tool_name", ""), it, idx, "tool_name")).strip()
+                    args_obj = _res(_parse_json_or(cfg.get("arguments", "{}"), {}), it, idx, "arguments")
+                    rpc = {"jsonrpc": "2.0", "id": idx + 1, "method": "tools/call", "params": {"name": tname, "arguments": args_obj}}
+                resp = await client.post(server_url, json=rpc)
+                resp.raise_for_status()
+                body = resp.json()
+                if "error" in body:
+                    raise RuntimeError(f"MCP error: {body['error']}")
+                out.append({**it, "mcp_result": body.get("result")})
+        return {"main": out}
 
     if ntype in _PLUGIN_HANDLERS:
         ctx = {

@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from flowforge.engine import run_workflow
+from flowforge.exporter import export_workflow_to_python
 from flowforge.importer import import_n8n_workflow
+from flowforge.linter import lint_workflow
 from flowforge.seed import seed_if_empty
 from flowforge.storage import DEFAULT_DB, Store, canonical_workflow_json
 
@@ -51,9 +53,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         run_workflow(
             wf,
             store.get_secrets_map(),
-            trigger_type="cli",
+            trigger_type="simulate" if getattr(args, "simulate", False) else "cli",
             trigger_payload=payload,
             store=store,
+            simulate=bool(getattr(args, "simulate", False)),
         )
     )
     if from_db:
@@ -117,6 +120,40 @@ def cmd_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_lint(args: argparse.Namespace) -> int:
+    """Phase 6.4: Lint one or all workflows (exits 1 if any error-severity issue is found)."""
+    store = _load_store(args.db)
+    wfs = [store.get_workflow(args.workflow_id)] if args.workflow_id else store.list_workflows()
+    wfs = [w for w in wfs if w]
+    reports = [lint_workflow(w) for w in wfs]
+    print(json.dumps(reports, indent=2))
+    return 0 if all(r["passed"] for r in reports) else 1
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Phase 6.2: Verify tamper-evident execution audit hash chain."""
+    store = Store(Path(args.db) if args.db else DEFAULT_DB)
+    res = store.verify_audit_chain()
+    print(json.dumps(res, indent=2))
+    return 0 if res["valid"] else 1
+
+
+def cmd_export_python(args: argparse.Namespace) -> int:
+    """Phase 6.6: Export workflow as a standalone asyncio Python script."""
+    store = _load_store(args.db)
+    wf = store.get_workflow(args.workflow_id)
+    if not wf:
+        print(f"Error: workflow '{args.workflow_id}' not found.", file=sys.stderr)
+        return 2
+    code = export_workflow_to_python(wf)
+    if args.output:
+        Path(args.output).write_text(code, encoding="utf-8", newline="\n")
+        print(f"Exported standalone Python script -> {args.output}")
+    else:
+        print(code)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="flowforge", description="FlowForge headless workflow CLI")
     parser.add_argument("--db", default=None, help="Path to FlowForge SQLite database")
@@ -128,7 +165,20 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Run a workflow by ID or JSON file path")
     p_run.add_argument("target", help="Workflow ID or path to workflow .json")
     p_run.add_argument("--payload", default=None, help="Optional JSON trigger payload")
+    p_run.add_argument("--simulate", action="store_true", help="Dry-run without side effects (Phase 6)")
     p_run.set_defaults(func=cmd_run)
+
+    p_lint = sub.add_parser("lint", help="Lint one or all workflows for security/governance issues")
+    p_lint.add_argument("workflow_id", nargs="?", default=None, help="Optional workflow ID")
+    p_lint.set_defaults(func=cmd_lint)
+
+    p_ver = sub.add_parser("verify", help="Verify tamper-evident execution audit hash chain")
+    p_ver.set_defaults(func=cmd_verify)
+
+    p_exppy = sub.add_parser("export-python", help="Export a workflow to a standalone asyncio Python script")
+    p_exppy.add_argument("workflow_id", help="Workflow ID to export")
+    p_exppy.add_argument("-o", "--output", default=None, help="Output .py file path")
+    p_exppy.set_defaults(func=cmd_export_python)
 
     p_exp = sub.add_parser("export", help="Export a workflow as canonical JSON")
     p_exp.add_argument("workflow_id", help="Workflow ID to export")

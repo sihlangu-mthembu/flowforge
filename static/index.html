@@ -131,9 +131,9 @@
     pointer-events: stroke; cursor: pointer; transition: stroke 0.15s, stroke-width 0.15s;
   }
   .edge-path:hover { stroke: var(--red); stroke-width: 3.4; }
-  .edge-path.true, .edge-path.approved, .edge-path.ok, .edge-path.auto, .edge-path.same { stroke: rgba(34, 197, 94, 0.75); }
-  .edge-path.warn, .edge-path.review, .edge-path.different { stroke: rgba(245, 158, 11, 0.85); }
-  .edge-path.false, .edge-path.rejected, .edge-path.blocked, .edge-path.in_b_only { stroke: rgba(239, 68, 68, 0.78); }
+  .edge-path.true, .edge-path.approved, .edge-path.ok, .edge-path.auto, .edge-path.same, .edge-path.pass { stroke: rgba(34, 197, 94, 0.75); }
+  .edge-path.warn, .edge-path.review, .edge-path.different, .edge-path.flag { stroke: rgba(245, 158, 11, 0.85); }
+  .edge-path.false, .edge-path.rejected, .edge-path.blocked, .edge-path.in_b_only, .edge-path.block { stroke: rgba(239, 68, 68, 0.78); }
   .edge-path.in_a_only { stroke: rgba(56, 189, 248, 0.8); }
   .edge-path.error { stroke: rgba(249, 115, 22, 0.85); stroke-dasharray: 6 3; }
   .edge-path.active { stroke: var(--amber-lt); stroke-width: 3; }
@@ -196,9 +196,9 @@
   .port:hover { transform: scale(1.28); border-color: var(--amber-lt); background: var(--amber); }
   .port-in { left: -7px; top: 34px; }
   .port-out { right: -7px; }
-  .port-out.true, .port-out.approved, .port-out.ok, .port-out.auto, .port-out.same { border-color: var(--green); }
-  .port-out.warn, .port-out.review, .port-out.different { border-color: var(--amber); }
-  .port-out.false, .port-out.rejected, .port-out.blocked, .port-out.in_b_only { border-color: var(--red); }
+  .port-out.true, .port-out.approved, .port-out.ok, .port-out.auto, .port-out.same, .port-out.pass { border-color: var(--green); }
+  .port-out.warn, .port-out.review, .port-out.different, .port-out.flag { border-color: var(--amber); }
+  .port-out.false, .port-out.rejected, .port-out.blocked, .port-out.in_b_only, .port-out.block { border-color: var(--red); }
   .port-out.in_a_only { border-color: var(--cyan); }
   .port-out.error { border-color: var(--orange); }
   .port-label {
@@ -376,6 +376,7 @@
     <button class="btn" id="btn-creds">Credentials</button>
     <button class="btn" id="btn-secrets">Secrets</button>
     <button class="btn" id="btn-save">Save</button>
+    <button class="btn" id="btn-simulate" title="Dry-run without sending emails, POSTs, or writing files" style="border-color:rgba(56,189,248,0.45);color:var(--cyan);">🧪 Sim</button>
     <button class="btn btn-danger" id="btn-stop" style="display:none;">■ Stop</button>
     <button class="btn btn-primary" id="btn-run">▶ Run</button>
   </div>
@@ -465,8 +466,13 @@
           <input id="wfs-mins-saved" type="number" min="0" max="600" value="0" />
         </div>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
-        <button class="btn" id="btn-open-versions">📜 Version History</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;flex-wrap:wrap;gap:6px;">
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          <button class="btn" id="btn-open-versions" style="font-size:11px;padding:5px 8px;">📜 Versions</button>
+          <button class="btn" id="btn-lint-wf" style="font-size:11px;padding:5px 8px;">🔍 Lint</button>
+          <button class="btn" id="btn-export-py" style="font-size:11px;padding:5px 8px;">🐍 Export .py</button>
+          <button class="btn" id="btn-verify-audit" style="font-size:11px;padding:5px 8px;">🔐 Verify Audit</button>
+        </div>
         <div style="display:flex;gap:8px;">
           <button class="btn" onclick="closeModal('modal-wf-settings')">Cancel</button>
           <button class="btn btn-primary" id="btn-save-wf-settings">Save Settings</button>
@@ -790,7 +796,7 @@ function renderEdges() {
     const b = getPortCoords(e.target, 'in', 'main');
     const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     const cls = ['edge-path'];
-    if (['true', 'false', 'approved', 'rejected', 'ok', 'warn', 'blocked', 'auto', 'review', 'same', 'different', 'in_a_only', 'in_b_only', 'error'].includes(e.sourceHandle)) {
+    if (['true', 'false', 'approved', 'rejected', 'ok', 'warn', 'blocked', 'auto', 'review', 'same', 'different', 'in_a_only', 'in_b_only', 'pass', 'flag', 'block', 'error'].includes(e.sourceHandle)) {
       cls.push(e.sourceHandle);
     }
     const tgtStatus = state.lastExec?.node_results?.[e.target]?.status;
@@ -1467,12 +1473,13 @@ async function saveCurrent(opts = {}) {
   if (!opts.silent) toast('Workflow saved to SQLite');
 }
 
-async function runCurrent() {
+async function runCurrent(opts = {}) {
   if (!state.current) return;
+  const simulate = !!opts.simulate;
   const btn = document.getElementById('btn-run');
   const stopBtn = document.getElementById('btn-stop');
   btn.disabled = true;
-  btn.textContent = 'Streaming…';
+  btn.textContent = simulate ? 'Simulating…' : 'Streaming…';
   stopBtn.style.display = 'inline-flex';
   state.runningExecutionId = null;
   try {
@@ -1483,7 +1490,7 @@ async function runCurrent() {
     const res = await fetch(`/api/workflows/${state.current.id}/run-stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ simulate }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
@@ -1527,14 +1534,15 @@ async function runCurrent() {
       renderGraph();
       renderInspector();
       const ran = Object.values(finalExec.node_results).filter(r => ['success', 'pinned', 'handled_error', 'waiting'].includes(r.status)).length;
+      const simTag = simulate ? '🧪 SIMULATED · ' : '';
       document.getElementById('run-summary').innerHTML = finalExec.status === 'success'
-        ? `<b>✓ Success</b> · ${ran} nodes executed in ${finalExec.duration_ms}ms`
+        ? `<b>${simTag}✓ Success</b> · ${ran} nodes executed in ${finalExec.duration_ms}ms`
         : finalExec.status === 'waiting'
           ? `<b style="color:#c7d2fe;">⏸ Waiting</b> · open paused node to approve / resume`
           : finalExec.status === 'cancelled'
             ? `<b style="color:var(--orange);">■ Stopped</b> · cancelled by user`
             : `<b style="color:var(--red);">✕ Error</b> · ${escapeHtml(finalExec.error || 'failed')}`;
-      toast(finalExec.status === 'success' ? `Streamed ${ran} nodes in ${finalExec.duration_ms}ms` : finalExec.status === 'waiting' ? 'Workflow paused — awaiting approval / resume' : finalExec.status === 'cancelled' ? 'Execution stopped' : 'Workflow finished with error');
+      toast(finalExec.status === 'success' ? `${simTag}Streamed ${ran} nodes in ${finalExec.duration_ms}ms` : finalExec.status === 'waiting' ? 'Workflow paused — awaiting approval / resume' : finalExec.status === 'cancelled' ? 'Execution stopped' : 'Workflow finished with error');
     }
   } catch (err) {
     toast(`Run failed: ${err.message}`);
@@ -1684,7 +1692,23 @@ document.getElementById('btn-impact').onclick = async () => {
     </div>
     ${rowsHtml}`;
 };
-document.getElementById('btn-run').onclick = runCurrent;
+document.getElementById('btn-run').onclick = () => runCurrent({ simulate: false });
+document.getElementById('btn-simulate').onclick = () => runCurrent({ simulate: true });
+document.getElementById('btn-lint-wf').onclick = async () => {
+  if (!state.current) return;
+  await saveCurrent({ silent: true });
+  const r = await api(`/api/workflows/${state.current.id}/lint`);
+  closeModal('modal-wf-settings');
+  toast(r.issues.length ? `Lint: ${r.error_count} err, ${r.warning_count} warn — ${r.issues[0].message}` : '✓ Lint passed (0 issues)');
+};
+document.getElementById('btn-export-py').onclick = () => {
+  if (!state.current) return;
+  window.open(`/api/workflows/${state.current.id}/export-python`, '_blank');
+};
+document.getElementById('btn-verify-audit').onclick = async () => {
+  const r = await api('/api/audit/verify');
+  toast(r.valid ? `✓ Audit chain intact (${r.checked} runs verified)` : `✕ Audit TAMPERED at #${r.broken_seq}: ${r.reason}`);
+};
 document.getElementById('btn-test-node').onclick = runSingleSelectedNode;
 document.getElementById('btn-new').onclick = async () => {
   const wf = await api('/api/workflows', {

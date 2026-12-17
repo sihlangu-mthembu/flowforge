@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import getpass
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -105,6 +106,16 @@ CREATE TABLE IF NOT EXISTS impact_log (
     recorded_at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_impact_wf ON impact_log (workflow_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_chain (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    execution_id TEXT UNIQUE NOT NULL,
+    workflow_id  TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    prev_hash    TEXT NOT NULL,
+    chain_hash   TEXT NOT NULL,
+    recorded_at  TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS secrets (
     key        TEXT PRIMARY KEY,
@@ -416,7 +427,74 @@ class Store:
             conn.commit()
         if out.get("status") in ("success", "error"):
             self._record_impact(out)
+        if out.get("status") in ("success", "error", "cancelled"):
+            self._append_audit_chain(out)
         return out
+
+    @staticmethod
+    def _compute_chain_hash(prev_hash: str, ex_id: str, wf_id: str, status: str, node_results_json: str) -> str:
+        raw = f"{prev_hash}|{ex_id}|{wf_id}|{status}|{node_results_json}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def _append_audit_chain(self, ex: dict[str, Any]) -> None:
+        nr_json = json.dumps(ex.get("node_results") or {}, sort_keys=True)
+        with self._conn() as conn:
+            exists = conn.execute("SELECT 1 FROM audit_chain WHERE execution_id = ?", (ex["id"],)).fetchone()
+            if exists:
+                return
+            last = conn.execute("SELECT chain_hash FROM audit_chain ORDER BY seq DESC LIMIT 1").fetchone()
+            prev_hash = last["chain_hash"] if last else "GENESIS"
+            chash = self._compute_chain_hash(prev_hash, ex["id"], ex["workflow_id"], ex["status"], nr_json)
+            conn.execute(
+                """
+                INSERT INTO audit_chain (execution_id, workflow_id, status, prev_hash, chain_hash, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (ex["id"], ex["workflow_id"], ex["status"], prev_hash, chash, _now()),
+            )
+
+    def verify_audit_chain(self) -> dict[str, Any]:
+        """P6.2: Cryptographically verify every execution hash & chain link from GENESIS."""
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM audit_chain ORDER BY seq ASC").fetchall()
+            expected_prev = "GENESIS"
+            checked = 0
+            for r in rows:
+                checked += 1
+                if r["prev_hash"] != expected_prev:
+                    return {
+                        "valid": False,
+                        "checked": checked,
+                        "broken_seq": r["seq"],
+                        "execution_id": r["execution_id"],
+                        "reason": "prev_hash chain link mismatch",
+                    }
+                ex_row = conn.execute(
+                    "SELECT workflow_id, status, node_results_json FROM executions WHERE id = ?",
+                    (r["execution_id"],),
+                ).fetchone()
+                if not ex_row:
+                    return {
+                        "valid": False,
+                        "checked": checked,
+                        "broken_seq": r["seq"],
+                        "execution_id": r["execution_id"],
+                        "reason": "execution record deleted or missing",
+                    }
+                nr_canon = json.dumps(json.loads(ex_row["node_results_json"]), sort_keys=True)
+                recomputed = self._compute_chain_hash(
+                    r["prev_hash"], r["execution_id"], ex_row["workflow_id"], ex_row["status"], nr_canon
+                )
+                if recomputed != r["chain_hash"]:
+                    return {
+                        "valid": False,
+                        "checked": checked,
+                        "broken_seq": r["seq"],
+                        "execution_id": r["execution_id"],
+                        "reason": "execution payload hash tampered",
+                    }
+                expected_prev = r["chain_hash"]
+            return {"valid": True, "checked": checked, "head_hash": expected_prev}
 
     def _record_impact(self, ex: dict[str, Any]) -> None:
         wf = self.get_workflow(ex["workflow_id"])

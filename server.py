@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import html
 import json
 import os
+import secrets as py_secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
+
+import httpx
 
 from croniter import croniter
 from fastapi import FastAPI, HTTPException, Request
@@ -38,7 +42,8 @@ seed_if_empty(store)
 job_queue = JobQueue(lambda: store)
 
 _last_scheduled: dict[str, float] = {}
-VALID_CRED_KINDS = {"bearer", "basic", "api_key_header", "oauth2"}
+_oauth_pkce_pending: dict[str, dict[str, Any]] = {}
+VALID_CRED_KINDS = {"bearer", "basic", "api_key_header", "oauth2", "smtp"}
 ALLOWED_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "testserver"}
 STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -771,6 +776,134 @@ def delete_credential_endpoint(cid: str):
     if not store.delete_credential(cid):
         raise HTTPException(status_code=404, detail="Credential not found")
     return {"deleted": cid}
+
+
+@app.post("/api/credentials/{cid}/test")
+async def test_credential_endpoint(cid: str):
+    """B4: Test a saved credential's configuration, optional test_url, or SMTP handshake."""
+    cred = store.get_credential(cid)
+    if not cred:
+        raise HTTPException(status_code=404, detail="Credential not found")
+    kind = cred["kind"]
+    data = cred["data"] or {}
+    if kind == "bearer":
+        if not str(data.get("token") or "").strip():
+            return {"ok": False, "detail": "Bearer token is empty"}
+    elif kind == "basic":
+        if not str(data.get("username") or "").strip():
+            return {"ok": False, "detail": "Basic auth username is empty"}
+    elif kind == "api_key_header":
+        if not str(data.get("api_key") or "").strip():
+            return {"ok": False, "detail": "API key value is empty"}
+    elif kind == "oauth2":
+        if not (data.get("access_token") or (data.get("refresh_token") and data.get("token_url"))):
+            return {"ok": False, "detail": "OAuth2 needs access_token or refresh_token + token_url (or run OAuth2 sign-in)"}
+    elif kind == "smtp":
+        host = str(data.get("host") or "").strip()
+        port = int(data.get("port") or 587)
+        if not host:
+            return {"ok": False, "detail": "SMTP host is empty"}
+        import smtplib
+
+        def _check_smtp():
+            with smtplib.SMTP(host, port, timeout=5) as srv:
+                srv.ehlo()
+
+        try:
+            await asyncio.to_thread(_check_smtp)
+            return {"ok": True, "detail": f"SMTP EHLO succeeded on {host}:{port}"}
+        except Exception as exc:
+            return {"ok": False, "detail": f"SMTP test failed: {exc}"}
+
+    test_url = str(data.get("test_url") or "").strip()
+    if test_url:
+        try:
+            headers = await ff_nodes._apply_credential_headers(cred["id"], {}, store)
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                r = await client.get(test_url, headers=headers)
+            return {"ok": r.status_code < 400, "status_code": r.status_code, "detail": f"HTTP {r.status_code} from {test_url}"}
+        except Exception as exc:
+            return {"ok": False, "detail": f"HTTP test failed: {exc}"}
+    return {"ok": True, "detail": f"{kind.upper()} credential '{cred['name']}' is valid and Fernet-encrypted."}
+
+
+@app.get("/oauth/start/{cid}")
+def oauth2_pkce_start(cid: str, request: Request):
+    """B4: Build OAuth2 Authorization Code + PKCE (S256) consent URL."""
+    cred = store.get_credential(cid)
+    if not cred or cred["kind"] != "oauth2":
+        raise HTTPException(status_code=404, detail="OAuth2 credential not found")
+    data = cred["data"] or {}
+    auth_url = str(data.get("auth_url") or "").strip()
+    client_id = str(data.get("client_id") or "").strip()
+    if not auth_url or not client_id:
+        raise HTTPException(status_code=400, detail="OAuth2 credential requires auth_url and client_id")
+    verifier = py_secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    state_tok = py_secrets.token_urlsafe(24)
+    redirect_uri = str(request.url_for("oauth2_pkce_callback"))
+    _oauth_pkce_pending[state_tok] = {
+        "cred_id": cid,
+        "code_verifier": verifier,
+        "redirect_uri": redirect_uri,
+        "created_at": time.time(),
+    }
+    params = urlencode(
+        {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "scope": str(data.get("scope") or "openid profile email offline_access"),
+            "state": state_tok,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+    )
+    sep = "&" if "?" in auth_url else "?"
+    return {"authorize_url": f"{auth_url}{sep}{params}", "state": state_tok, "redirect_uri": redirect_uri}
+
+
+@app.get("/oauth/callback", name="oauth2_pkce_callback", response_class=HTMLResponse)
+async def oauth2_pkce_callback(code: str = "", state: str = "", error: str = ""):
+    """B4: Exchange OAuth2 PKCE authorization code for encrypted access + refresh tokens."""
+    if error:
+        return HTMLResponse(f"<h2>OAuth2 Error</h2><p>{html.escape(error)}</p>", status_code=400)
+    pending = _oauth_pkce_pending.pop(state, None)
+    if not pending or not code:
+        return HTMLResponse("<h2>Invalid or expired OAuth2 state</h2>", status_code=400)
+    cred = store.get_credential(pending["cred_id"])
+    if not cred:
+        return HTMLResponse("<h2>Credential not found</h2>", status_code=404)
+    data = dict(cred["data"] or {})
+    token_url = str(data.get("token_url") or "").strip()
+    if not token_url:
+        return HTMLResponse("<h2>Credential missing token_url</h2>", status_code=400)
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            token_url,
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": pending["redirect_uri"],
+                "client_id": data.get("client_id", ""),
+                "client_secret": data.get("client_secret", ""),
+                "code_verifier": pending["code_verifier"],
+            },
+        )
+        resp.raise_for_status()
+        tok = resp.json()
+    data["access_token"] = tok.get("access_token", "")
+    if tok.get("refresh_token"):
+        data["refresh_token"] = tok["refresh_token"]
+    if tok.get("expires_in"):
+        data["expires_at"] = time.time() + float(tok["expires_in"])
+    store.save_credential(cred["name"], "oauth2", data, cred_id=cred["id"])
+    return HTMLResponse(
+        "<body style='background:#090d16;color:#f1f5f9;font-family:sans-serif;padding:40px;text-align:center;'>"
+        "<h2 style='color:#4ade80;'>✓ OAuth2 Connected</h2>"
+        "<p>Tokens encrypted with Fernet and stored locally.</p>"
+        "<a href='/' style='color:#fbbf24;'>Return to FlowForge Studio</a></body>"
+    )
 
 
 @app.api_route("/webhook/{wf_id}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])

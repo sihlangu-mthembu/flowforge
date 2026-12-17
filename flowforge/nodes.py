@@ -26,9 +26,11 @@ import httpx
 from flowforge.binary import resolve_binary_ref, save_binary
 from flowforge.expressions import resolve_value
 from flowforge.extract import verify_extraction
+from flowforge.integrations import INTEGRATION_NODE_SPECS, INTEGRATION_TYPES, execute_integration_node
 from flowforge.llm import call_llm_unified
 from flowforge.plugins import load_plugins
 from flowforge.tools import execute_allowlisted_tool
+from flowforge.transforms import TRANSFORM_NODE_SPECS, TRANSFORM_TYPES, execute_transform_node
 
 LLM_PROVIDERS = ["ollama", "gemini", "anthropic", "openai", "azure_openai", "openai_compatible"]
 
@@ -590,14 +592,14 @@ BUILTIN_NODES: list[dict[str, Any]] = [
 ]
 
 _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
-NODE_CATALOG: list[dict[str, Any]] = BUILTIN_NODES + _PLUGIN_SPECS
+NODE_CATALOG: list[dict[str, Any]] = BUILTIN_NODES + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
 NODE_BY_TYPE: dict[str, dict[str, Any]] = {n["type"]: n for n in NODE_CATALOG}
 
 
 def reload_plugins() -> list[dict[str, Any]]:
     global _PLUGIN_SPECS, _PLUGIN_HANDLERS, NODE_CATALOG, NODE_BY_TYPE
     _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
-    NODE_CATALOG = BUILTIN_NODES + _PLUGIN_SPECS
+    NODE_CATALOG = BUILTIN_NODES + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
     NODE_BY_TYPE = {n["type"]: n for n in NODE_CATALOG}
     return NODE_CATALOG
 
@@ -743,6 +745,16 @@ async def execute_node(
             "execution_id": execution_id,
         }
         return await _PLUGIN_HANDLERS[ntype](node, items, ctx)
+
+    if ntype in TRANSFORM_TYPES:
+        return execute_transform_node(
+            node, items, node_outputs, secrets, workflow=workflow, execution_id=execution_id
+        )
+
+    if ntype in INTEGRATION_TYPES:
+        return await execute_integration_node(
+            node, items, node_outputs, secrets, store=store, workflow=workflow, execution_id=execution_id
+        )
 
     if ntype == "manual_trigger":
         if trigger_payload is not None:

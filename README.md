@@ -44,13 +44,15 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
 - **Workable Run History & Studio Ergonomics (E9 + Phase 5):**
   - Filter execution history by workflow, status, trigger type, and date; **↻ Replay** any past run with its original trigger payload; automatic 1 MB per-node stored data cap with truncation note; retention pruning by `keep` or `older_than_days`.
   - Inspector output viewer toggles between **JSON**, **Table**, and clickable **Schema** views; canvas includes **Undo/Redo** (`Ctrl+Z`/`Ctrl+Y`), **Copy/Paste/Duplicate** (`Ctrl+C`/`Ctrl+V`/`Ctrl+D`), draggable **Sticky Notes** (`+ Note`), **Quick Node Palette** (`Ctrl+K`), and **item counts on edges**.
-- **29 Nodes (27 Built-ins + 2 Drop-in Plugins):**
+- **46 Nodes (44 Built-ins + 2 Drop-in Plugins):**
   - *Triggers (3):* Manual Trigger, Live HTTP Webhook (POST-only default, multipart file upload, HMAC/Bearer/Secret auth), Schedule Trigger (5-field Cron or interval)
-  - *Actions (10):* HTTP Request (JSON & binary download/upload), AI / LLM (6 providers + cost telemetry), AI Agent (Tools), **Structured Extract (Checked)**, Respond to Webhook, Notify (Slack/Discord), SQLite Query, Python Code (subprocess), Read / Write File (JSON/text/binary), Run Tool (Allowlist)
-  - *Logic (7):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, Wait / Resume, Human Approval
-  - *Data (7):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip
+  - *Actions (12):* HTTP Request (JSON & binary download/upload), AI / LLM (6 providers + cost telemetry), AI Agent (Tools), Structured Extract (Checked), Respond to Webhook, Notify (Slack/Discord), **Send Email (SMTP)**, **Database Query (Read-Only Guard)**, SQLite Query, Python Code (subprocess), Read / Write File (JSON/text/binary), Run Tool (Allowlist)
+  - *Logic (9):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, Wait / Resume, Human Approval, **No Operation**, **Stop and Error**
+  - *Data (20):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, **Aggregate**, **Summarize**, **Sort**, **Limit**, **Remove Duplicates**, **Rename Keys**, **Compare Datasets**, **Date & Time**, **Crypto / Hash**, **HTML Extract**, **XML ↔ JSON**, **Markdown ↔ HTML**, **Edit Image (Pillow)**
   - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build (hot-reload via `↻`)
-- **10 Seeded Starter Workflows:**
+- **Credentials Vault with Test & OAuth2 PKCE (B4):**
+  - Fernet-encrypted `bearer`, `basic`, `api_key_header`, `oauth2` (full Authorization Code + PKCE `S256` at `/oauth/start/{id}` -> `/oauth/callback` + auto-refresh), and `smtp`, with a 1-click **Test** button (`POST /api/credentials/{id}/test`).
+- **11 Seeded Starter Workflows:**
   1. *Live USD/ZAR FX Alert Pipeline*
   2. *Webhook Invoice Triage Router*
   3. *Batch Orders → Split, Filter & SQLite*
@@ -61,6 +63,7 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   8. *PDF Upload → Extract Text & Export CSV (E7)*
   9. *Governance: Data Quality → Mandate Check (T1)*
   10. *Checked Invoice Extract → Auto vs Review (A2/E5)*
+  11. *Reconcile & Summarize Datasets (B2)*
 
 ## Quickstart (Local Python)
 
@@ -98,7 +101,7 @@ docker compose up -d
 
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
-- **Not yet implemented (next roadmap milestones):** Data transform pack (`B2`), Email/Microsoft Graph/Google/DB integrations (`B3–B4`), OpenAPI node generator (`B1`), MCP client/server (`A4`), RAG/Guardrails (`A5–A6`), and Phase 6 (Typed contracts, Simulate mode, hash-chained audit trail, linter, Export to Python).
+- **Not yet implemented (next roadmap milestones):** Microsoft Graph / Google / SFTP / S3 integrations (`B3` remaining), OpenAPI node generator (`B1`), MCP client/server (`A4`), RAG & Guardrails (`A5–A6`), Workflow Evals & NL Draft Generator (`A7–A8`), and Phase 6 (Typed contracts, Simulate mode, hash-chained audit trail, linter, Export to Python).
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

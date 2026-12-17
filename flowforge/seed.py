@@ -620,3 +620,63 @@ def seed_if_empty(store: Store) -> None:
             ],
         }
     )
+
+    store.save_workflow(
+        {
+            "id": "wf_reconcile_and_summarize",
+            "name": "Reconcile & Summarize Datasets (B2)",
+            "description": "Compares ledger vs custodian datasets into matched/mismatched/missing ports, summarizes by vendor, sorts descending, and hashes an audit fingerprint.",
+            "active": False,
+            "settings": {"minutes_saved_per_run": 20},
+            "nodes": [
+                {
+                    "id": "rc1",
+                    "type": "manual_trigger",
+                    "name": "Ledger vs Custodian",
+                    "x": 50,
+                    "y": 195,
+                    "config": {
+                        "payload": '{"ledger": [{"id": "TX-1", "vendor": "Transnet", "amount": 5000}, {"id": "TX-2", "vendor": "Sasol", "amount": 3200}, {"id": "TX-3", "vendor": "Transnet", "amount": 1800}], "custodian": [{"id": "TX-1", "vendor": "Transnet", "amount": 5000}, {"id": "TX-2", "vendor": "Sasol", "amount": 3500}, {"id": "TX-4", "vendor": "Eskom", "amount": 900}]}'
+                    },
+                },
+                {
+                    "id": "rc2",
+                    "type": "compare_datasets",
+                    "name": "Compare Datasets",
+                    "x": 330,
+                    "y": 195,
+                    "config": {"dataset_a": "{{ $json.ledger }}", "dataset_b": "{{ $json.custodian }}", "key_field": "id"},
+                },
+                {
+                    "id": "rc3",
+                    "type": "summarize",
+                    "name": "Summarize Matched",
+                    "x": 640,
+                    "y": 90,
+                    "config": {"group_by": "vendor", "value_field": "amount"},
+                },
+                {
+                    "id": "rc4",
+                    "type": "crypto_hash",
+                    "name": "Audit SHA-256",
+                    "x": 930,
+                    "y": 90,
+                    "config": {"operation": "sha256", "value": "{{ $json }}", "output_field": "audit_sha256"},
+                },
+                {
+                    "id": "rc5",
+                    "type": "set_fields",
+                    "name": "Flag Discrepancies",
+                    "x": 640,
+                    "y": 300,
+                    "config": {"fields": '{"recon_status": "MISMATCH"}', "keep_existing": True},
+                },
+            ],
+            "edges": [
+                {"id": "rce1", "source": "rc1", "sourceHandle": "main", "target": "rc2", "targetHandle": "main"},
+                {"id": "rce2", "source": "rc2", "sourceHandle": "same", "target": "rc3", "targetHandle": "main"},
+                {"id": "rce3", "source": "rc3", "sourceHandle": "main", "target": "rc4", "targetHandle": "main"},
+                {"id": "rce4", "source": "rc2", "sourceHandle": "different", "target": "rc5", "targetHandle": "main"},
+            ],
+        }
+    )

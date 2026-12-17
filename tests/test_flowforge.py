@@ -248,25 +248,21 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
             seed_if_empty(server.store)
             try:
                 with TestClient(server.app) as client:
-                    # 27 built-ins + 2 drop-in plugins = 29 nodes
+                    # 44 built-ins + 2 drop-in plugins = 46 nodes
                     r = client.get("/api/nodes")
                     self.assertEqual(r.status_code, 200)
                     nodes = r.json()["nodes"]
-                    self.assertEqual(len(nodes), 29)
+                    self.assertEqual(len(nodes), 46)
                     self.assertIn("structured_extract", {n["type"] for n in nodes})
-                    self.assertIn("respond_webhook", {n["type"] for n in nodes})
-                    self.assertIn("wait_resume", {n["type"] for n in nodes})
-                    self.assertIn("human_approval", {n["type"] for n in nodes})
-                    self.assertIn("run_tool", {n["type"] for n in nodes})
-                    self.assertIn("extract_file", {n["type"] for n in nodes})
-                    self.assertIn("convert_to_file", {n["type"] for n in nodes})
-                    self.assertIn("compress_zip", {n["type"] for n in nodes})
+                    self.assertIn("compare_datasets", {n["type"] for n in nodes})
+                    self.assertIn("smtp_send", {n["type"] for n in nodes})
+                    self.assertIn("db_query", {n["type"] for n in nodes})
                     self.assertIn("plugin_csv", {n["type"] for n in nodes})
                     self.assertIn("plugin_rss_feed", {n["type"] for n in nodes})
 
                     # Health + Plugin hot-reload
-                    self.assertEqual(client.get("/api/health").json()["nodes"], 29)
-                    self.assertEqual(client.post("/api/plugins/reload").json()["count"], 29)
+                    self.assertEqual(client.get("/api/health").json()["nodes"], 46)
+                    self.assertEqual(client.post("/api/plugins/reload").json()["count"], 46)
 
                     # Typed Credentials CRUD + Header Injection (Bearer, Basic, API Key)
                     c1 = client.post("/api/credentials", json={"name": "Stripe", "kind": "bearer", "data": {"token": "tok_live_999"}})

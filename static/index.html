@@ -131,9 +131,10 @@
     pointer-events: stroke; cursor: pointer; transition: stroke 0.15s, stroke-width 0.15s;
   }
   .edge-path:hover { stroke: var(--red); stroke-width: 3.4; }
-  .edge-path.true, .edge-path.approved, .edge-path.ok, .edge-path.auto { stroke: rgba(34, 197, 94, 0.75); }
-  .edge-path.warn, .edge-path.review { stroke: rgba(245, 158, 11, 0.85); }
-  .edge-path.false, .edge-path.rejected, .edge-path.blocked { stroke: rgba(239, 68, 68, 0.78); }
+  .edge-path.true, .edge-path.approved, .edge-path.ok, .edge-path.auto, .edge-path.same { stroke: rgba(34, 197, 94, 0.75); }
+  .edge-path.warn, .edge-path.review, .edge-path.different { stroke: rgba(245, 158, 11, 0.85); }
+  .edge-path.false, .edge-path.rejected, .edge-path.blocked, .edge-path.in_b_only { stroke: rgba(239, 68, 68, 0.78); }
+  .edge-path.in_a_only { stroke: rgba(56, 189, 248, 0.8); }
   .edge-path.error { stroke: rgba(249, 115, 22, 0.85); stroke-dasharray: 6 3; }
   .edge-path.active { stroke: var(--amber-lt); stroke-width: 3; }
   .edge-draft { fill: none; stroke: var(--amber); stroke-width: 2.2; stroke-dasharray: 6 4; pointer-events: none; }
@@ -195,9 +196,10 @@
   .port:hover { transform: scale(1.28); border-color: var(--amber-lt); background: var(--amber); }
   .port-in { left: -7px; top: 34px; }
   .port-out { right: -7px; }
-  .port-out.true, .port-out.approved, .port-out.ok, .port-out.auto { border-color: var(--green); }
-  .port-out.warn, .port-out.review { border-color: var(--amber); }
-  .port-out.false, .port-out.rejected, .port-out.blocked { border-color: var(--red); }
+  .port-out.true, .port-out.approved, .port-out.ok, .port-out.auto, .port-out.same { border-color: var(--green); }
+  .port-out.warn, .port-out.review, .port-out.different { border-color: var(--amber); }
+  .port-out.false, .port-out.rejected, .port-out.blocked, .port-out.in_b_only { border-color: var(--red); }
+  .port-out.in_a_only { border-color: var(--cyan); }
   .port-out.error { border-color: var(--orange); }
   .port-label {
     position: absolute; right: 12px; font-size: 9px; font-weight: 700;
@@ -561,7 +563,8 @@
           <option value="bearer">Bearer Token</option>
           <option value="basic">Basic Auth (User/Pass)</option>
           <option value="api_key_header">API Key Header</option>
-          <option value="oauth2">OAuth2 (Auto-Refresh)</option>
+          <option value="oauth2">OAuth2 (PKCE + Auto-Refresh)</option>
+          <option value="smtp">SMTP Email Server</option>
         </select>
       </div>
       <div id="cred-fields" style="display:grid;gap:8px;margin-bottom:10px;"></div>
@@ -787,7 +790,7 @@ function renderEdges() {
     const b = getPortCoords(e.target, 'in', 'main');
     const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     const cls = ['edge-path'];
-    if (['true', 'false', 'approved', 'rejected', 'ok', 'warn', 'blocked', 'auto', 'review', 'error'].includes(e.sourceHandle)) {
+    if (['true', 'false', 'approved', 'rejected', 'ok', 'warn', 'blocked', 'auto', 'review', 'same', 'different', 'in_a_only', 'in_b_only', 'error'].includes(e.sourceHandle)) {
       cls.push(e.sourceHandle);
     }
     const tgtStatus = state.lastExec?.node_results?.[e.target]?.status;
@@ -2066,15 +2069,23 @@ document.getElementById('btn-prune-execs').onclick = async () => {
 };
 
 const CRED_FIELD_DEFS = {
-  bearer: [{ k: 'token', p: 'Bearer token', type: 'password' }],
-  basic: [{ k: 'username', p: 'Username', type: 'text' }, { k: 'password', p: 'Password', type: 'password' }],
-  api_key_header: [{ k: 'header_name', p: 'Header name (e.g. X-API-Key)', type: 'text', def: 'X-API-Key' }, { k: 'api_key', p: 'API Key', type: 'password' }],
+  bearer: [{ k: 'token', p: 'Bearer token', type: 'password' }, { k: 'test_url', p: 'Optional test URL (GET)', type: 'text' }],
+  basic: [{ k: 'username', p: 'Username', type: 'text' }, { k: 'password', p: 'Password', type: 'password' }, { k: 'test_url', p: 'Optional test URL (GET)', type: 'text' }],
+  api_key_header: [{ k: 'header_name', p: 'Header name (e.g. X-API-Key)', type: 'text', def: 'X-API-Key' }, { k: 'api_key', p: 'API Key', type: 'password' }, { k: 'test_url', p: 'Optional test URL (GET)', type: 'text' }],
   oauth2: [
-    { k: 'access_token', p: 'Access token (optional if refresh token set)', type: 'password' },
-    { k: 'refresh_token', p: 'Refresh token', type: 'password' },
-    { k: 'token_url', p: 'Token refresh URL (https://...)', type: 'text' },
+    { k: 'auth_url', p: 'Authorization URL (for PKCE sign-in)', type: 'text' },
+    { k: 'token_url', p: 'Token URL (https://...)', type: 'text' },
     { k: 'client_id', p: 'Client ID', type: 'text' },
-    { k: 'client_secret', p: 'Client Secret', type: 'password' },
+    { k: 'client_secret', p: 'Client Secret (optional for PKCE)', type: 'password' },
+    { k: 'scope', p: 'Scopes (e.g. openid profile offline_access)', type: 'text' },
+    { k: 'access_token', p: 'Access token (auto-filled after sign-in)', type: 'password' },
+    { k: 'refresh_token', p: 'Refresh token (auto-filled after sign-in)', type: 'password' },
+  ],
+  smtp: [
+    { k: 'host', p: 'SMTP Host (e.g. smtp.gmail.com)', type: 'text' },
+    { k: 'port', p: 'Port (587 or 465)', type: 'text', def: '587' },
+    { k: 'username', p: 'Username', type: 'text' },
+    { k: 'password', p: 'Password / App Password', type: 'password' },
   ],
 };
 
@@ -2111,8 +2122,28 @@ async function refreshCreds() {
         <span class="node-badge badge-skip" style="margin:0 0 0 6px;">${escapeHtml(c.kind.toUpperCase())}</span>
         <div style="font-size:10.5px;color:var(--muted);">ID: <code>${escapeHtml(c.id)}</code> · Updated ${c.updated_at}</div>
       </div>
-      <button class="btn btn-danger" style="padding:4px 8px;">Delete</button>`;
-    row.querySelector('button').onclick = async () => {
+      <div style="display:flex;gap:5px;">
+        ${c.kind === 'oauth2' ? `<button class="btn btn-cred-oauth" style="padding:4px 8px;font-size:11px;">Sign In</button>` : ''}
+        <button class="btn btn-cred-test" style="padding:4px 8px;font-size:11px;border-color:rgba(34,197,94,0.45);color:#4ade80;">Test</button>
+        <button class="btn btn-danger btn-cred-del" style="padding:4px 8px;">Delete</button>
+      </div>`;
+    const oauthBtn = row.querySelector('.btn-cred-oauth');
+    if (oauthBtn) {
+      oauthBtn.onclick = async () => {
+        try {
+          const r = await api(`/oauth/start/${encodeURIComponent(c.id)}`);
+          window.open(r.authorize_url, '_blank');
+          toast('Opened OAuth2 PKCE consent page');
+        } catch (err) { toast(`OAuth2: ${err.message}`); }
+      };
+    }
+    row.querySelector('.btn-cred-test').onclick = async () => {
+      try {
+        const r = await api(`/api/credentials/${encodeURIComponent(c.id)}/test`, { method: 'POST' });
+        toast(r.ok ? `✓ ${r.detail}` : `✕ ${r.detail}`);
+      } catch (err) { toast(`Test failed: ${err.message}`); }
+    };
+    row.querySelector('.btn-cred-del').onclick = async () => {
       await api(`/api/credentials/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
       refreshCreds();
       toast(`Deleted credential ${c.name}`);

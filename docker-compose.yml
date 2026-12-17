@@ -1,0 +1,12 @@
+services:
+  flowforge:
+    build: .
+    container_name: flowforge
+    ports:
+      - "8600:8600"
+    volumes:
+      - ./data:/app/data
+      - ./plugins:/app/plugins
+    environment:
+      - FLOWFORGE_PORT=8600
+    restart: unless-stopped

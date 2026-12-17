@@ -46,6 +46,14 @@ CREATE TABLE IF NOT EXISTS secrets (
     value_b64  TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS credentials (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    data_enc   TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -193,6 +201,20 @@ class Store:
             row = conn.execute("SELECT * FROM executions WHERE id = ?", (ex_id,)).fetchone()
             return self._row_to_execution(row) if row else None
 
+    def prune_executions(self, keep: int = 100) -> int:
+        keep = max(0, int(keep))
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM executions
+                WHERE id NOT IN (
+                    SELECT id FROM executions ORDER BY started_at DESC LIMIT ?
+                )
+                """,
+                (keep,),
+            )
+            return cur.rowcount
+
     @staticmethod
     def _row_to_execution(row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -242,3 +264,43 @@ class Store:
                 except (InvalidToken, Exception):
                     continue
             return out
+
+    # --- Typed Credentials Vault (Bearer / Basic / API Key Header / OAuth2) ---
+    def save_credential(self, name: str, kind: str, data: dict[str, Any], cred_id: str | None = None) -> dict[str, Any]:
+        cid = str(cred_id or f"cred_{uuid.uuid4().hex[:8]}")
+        now = _now()
+        token = self._fernet.encrypt(json.dumps(data).encode("utf-8")).decode("ascii")
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO credentials (id, name, kind, data_enc, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (cid, name.strip(), kind.strip(), f"fernet:{token}", now),
+            )
+        return {"id": cid, "name": name.strip(), "kind": kind.strip(), "updated_at": now}
+
+    def list_credentials(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT id, name, kind, updated_at FROM credentials ORDER BY name").fetchall()
+            return [dict(r) for r in rows]
+
+    def get_credential(self, cid_or_name: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM credentials WHERE id = ? OR name = ? LIMIT 1",
+                (cid_or_name, cid_or_name),
+            ).fetchone()
+            if not row:
+                return None
+            raw = row["data_enc"]
+            payload = json.loads(self._fernet.decrypt(raw[7:].encode("ascii")).decode("utf-8"))
+            return {
+                "id": row["id"],
+                "name": row["name"],
+                "kind": row["kind"],
+                "data": payload,
+                "updated_at": row["updated_at"],
+            }
+
+    def delete_credential(self, cid: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM credentials WHERE id = ?", (cid,))
+            return cur.rowcount > 0

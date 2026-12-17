@@ -203,3 +203,76 @@ def seed_if_empty(store: Store) -> None:
             ],
         }
     )
+
+    store.save_workflow(
+        {
+            "id": "wf_resilient_parallel",
+            "name": "Parallel + Error Port + Sub-Workflow + Plugin",
+            "description": "Demonstrates parallel branches, automatic error-port failover into a reusable sub-workflow, and the drop-in CSV plugin — 100% local & instant.",
+            "active": False,
+            "nodes": [
+                {
+                    "id": "r1",
+                    "type": "manual_trigger",
+                    "name": "Dispatch Manifest",
+                    "x": 50,
+                    "y": 195,
+                    "config": {
+                        "payload": '{"invoice_id": "INV-904", "vendor": "Cape Port Freight", "amount": 2850, "manifest_csv": "sku,qty,zone\\nPALLET-1,4,BAY-A\\nCRATE-9,2,BAY-C"}'
+                    },
+                },
+                {
+                    "id": "r2",
+                    "type": "code_python",
+                    "name": "Primary ERP Sync",
+                    "x": 340,
+                    "y": 85,
+                    "config": {
+                        "code": "# Simulated upstream ERP outage — watch the error port catch it!\nraise RuntimeError('Primary ERP returned 503 Service Unavailable')"
+                    },
+                },
+                {
+                    "id": "r3",
+                    "type": "plugin_csv",
+                    "name": "Parse Manifest CSV",
+                    "x": 340,
+                    "y": 305,
+                    "config": {"mode": "parse", "csv_field": "{{ $json.manifest_csv }}"},
+                },
+                {
+                    "id": "r4",
+                    "type": "set_fields",
+                    "name": "Prep Fallback Payload",
+                    "x": 650,
+                    "y": 85,
+                    "config": {
+                        "fields": '{"invoice_id": "{{ $json.input.invoice_id }}", "vendor": "{{ $json.input.vendor }}", "amount": "{{ $json.input.amount }}", "failover_reason": "{{ $json.error }}"}',
+                        "keep_existing": False,
+                    },
+                },
+                {
+                    "id": "r5",
+                    "type": "sub_workflow",
+                    "name": "Run Triage Sub-Flow",
+                    "x": 960,
+                    "y": 85,
+                    "config": {"workflow_id": "wf_webhook_triage"},
+                },
+                {
+                    "id": "r6",
+                    "type": "loop_paginate",
+                    "name": "Batch Manifest Rows",
+                    "x": 650,
+                    "y": 305,
+                    "config": {"mode": "chunk_batches", "batch_size": 1, "max_pages": 5},
+                },
+            ],
+            "edges": [
+                {"id": "re1", "source": "r1", "sourceHandle": "main", "target": "r2", "targetHandle": "main"},
+                {"id": "re2", "source": "r1", "sourceHandle": "main", "target": "r3", "targetHandle": "main"},
+                {"id": "re3", "source": "r2", "sourceHandle": "error", "target": "r4", "targetHandle": "main"},
+                {"id": "re4", "source": "r4", "sourceHandle": "main", "target": "r5", "targetHandle": "main"},
+                {"id": "re5", "source": "r3", "sourceHandle": "main", "target": "r6", "targetHandle": "main"},
+            ],
+        }
+    )

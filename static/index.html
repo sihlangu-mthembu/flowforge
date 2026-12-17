@@ -133,8 +133,14 @@
   .edge-path:hover { stroke: var(--red); stroke-width: 3.4; }
   .edge-path.true { stroke: rgba(34, 197, 94, 0.75); }
   .edge-path.false { stroke: rgba(239, 68, 68, 0.7); }
+  .edge-path.error { stroke: rgba(249, 115, 22, 0.85); stroke-dasharray: 6 3; }
   .edge-path.active { stroke: var(--amber-lt); stroke-width: 3; }
   .edge-draft { fill: none; stroke: var(--amber); stroke-width: 2.2; stroke-dasharray: 6 4; pointer-events: none; }
+
+  @keyframes pulse-amber {
+    0%, 100% { box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35), 0 8px 24px rgba(0,0,0,0.45); }
+    50% { box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.65), 0 12px 30px rgba(245,158,11,0.22); }
+  }
 
   /* Nodes */
   .node {
@@ -148,7 +154,10 @@
     border-color: var(--amber);
     box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.28), 0 12px 30px rgba(0, 0, 0, 0.55);
   }
+  .node.status-running { border-color: var(--amber-lt); animation: pulse-amber 1s infinite; }
   .node.status-success { border-color: rgba(34, 197, 94, 0.75); }
+  .node.status-handled_error { border-color: rgba(249, 115, 22, 0.85); }
+  .node.status-pinned { border-color: rgba(168, 85, 247, 0.85); }
   .node.status-error { border-color: rgba(239, 68, 68, 0.85); }
   .node.status-skipped { opacity: 0.52; }
   .node-accent { height: 4px; border-radius: 10px 10px 0 0; }
@@ -166,7 +175,10 @@
     padding: 3px 7px; border-radius: 6px; display: inline-flex; align-items: center; gap: 5px;
     font-family: 'JetBrains Mono', monospace;
   }
+  .badge-run { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
   .badge-ok { background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); }
+  .badge-warn { background: rgba(249, 115, 22, 0.16); color: #fb923c; border: 1px solid rgba(249, 115, 22, 0.42); }
+  .badge-pin { background: rgba(168, 85, 247, 0.16); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.42); }
   .badge-err { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
   .badge-skip { background: rgba(148, 163, 184, 0.12); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.25); }
 
@@ -182,10 +194,29 @@
   .port-out { right: -7px; }
   .port-out.true { border-color: var(--green); }
   .port-out.false { border-color: var(--red); }
+  .port-out.error { border-color: var(--orange); }
   .port-label {
-    position: absolute; right: 12px; font-size: 9.5px; font-weight: 700;
+    position: absolute; right: 12px; font-size: 9px; font-weight: 700;
     color: var(--muted); text-transform: uppercase; pointer-events: none;
   }
+  .port-label.error { color: #fb923c; }
+
+  /* Expression picker chips */
+  .expr-picker {
+    margin-bottom: 12px; padding: 9px 10px; border-radius: 9px;
+    background: rgba(245, 158, 11, 0.05); border: 1px solid rgba(245, 158, 11, 0.22);
+  }
+  .expr-picker-title {
+    font-size: 10px; font-weight: 700; color: var(--amber-lt);
+    text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 6px;
+  }
+  .expr-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .expr-chip {
+    background: #0a101d; color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.32);
+    border-radius: 6px; padding: 2px 7px; font-size: 10.5px;
+    font-family: 'JetBrains Mono', monospace; cursor: pointer; transition: all 0.12s;
+  }
+  .expr-chip:hover { background: rgba(245, 158, 11, 0.2); border-color: var(--amber-lt); }
 
   /* Bottom HUD */
   .canvas-hud {
@@ -257,7 +288,7 @@
 
   /* Toast */
   #toast {
-    position: fixed; bottom: 20px; right: 370px; z-index: 60;
+    position: fixed; top: 66px; right: 366px; z-index: 60;
     background: var(--card-hi); border: 1px solid var(--amber); color: var(--text);
     padding: 9px 14px; border-radius: 10px; font-weight: 600; font-size: 12px;
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5); display: none;
@@ -285,20 +316,22 @@
 
   <div class="actions">
     <button class="btn" id="btn-new">+ New</button>
-    <button class="btn" id="btn-import">Import n8n</button>
+    <button class="btn" id="btn-import">Import</button>
     <button class="btn" id="btn-export">Export</button>
     <button class="btn" id="btn-history">History</button>
+    <button class="btn" id="btn-creds">Credentials</button>
     <button class="btn" id="btn-secrets">Secrets</button>
     <button class="btn" id="btn-save">Save</button>
-    <button class="btn btn-primary" id="btn-run">▶ Run Workflow</button>
+    <button class="btn btn-primary" id="btn-run">▶ Run</button>
   </div>
 </div>
 
 <div class="workspace">
   <!-- Left Node Palette -->
   <div class="palette">
-    <div class="palette-head">
-      <input id="palette-search" type="text" placeholder="Search 16 nodes…" />
+    <div class="palette-head" style="display:flex;gap:6px;">
+      <input id="palette-search" type="text" placeholder="Search nodes…" style="flex:1;min-width:0;" />
+      <button class="btn" id="btn-reload-plugins" title="Hot-reload plugins/*.py" style="padding:5px 8px;">↻</button>
     </div>
     <div class="palette-list" id="palette-list"></div>
   </div>
@@ -332,8 +365,11 @@
   <!-- Right Node Inspector -->
   <div class="inspector">
     <div class="insp-head">
-      <strong id="insp-title">Inspector</strong>
-      <button class="btn btn-danger" id="btn-del-node" style="display:none;padding:4px 8px;">Delete</button>
+      <strong id="insp-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Inspector</strong>
+      <div style="display:flex;gap:5px;flex-shrink:0;">
+        <button class="btn" id="btn-test-node" style="display:none;padding:4px 8px;border-color:rgba(245,158,11,0.45);color:var(--amber-lt);" title="Execute only this node">▶ Test Node</button>
+        <button class="btn btn-danger" id="btn-del-node" style="display:none;padding:4px 8px;">Delete</button>
+      </div>
     </div>
     <div class="insp-tabs">
       <div class="insp-tab active" data-tab="config">Config</div>
@@ -348,9 +384,39 @@
   <div class="modal">
     <div class="modal-head">
       <span>Execution History (SQLite)</span>
-      <button class="btn" onclick="closeModal('modal-history')">✕</button>
+      <div style="display:flex;gap:6px;">
+        <button class="btn" id="btn-prune-execs" style="font-size:11px;padding:4px 8px;">Prune (keep 50)</button>
+        <button class="btn" onclick="closeModal('modal-history')">✕</button>
+      </div>
     </div>
     <div class="modal-body" id="history-list"></div>
+  </div>
+</div>
+
+<!-- Typed Credentials Vault Modal -->
+<div class="modal-bg" id="modal-creds">
+  <div class="modal">
+    <div class="modal-head">
+      <span>Typed Credentials Vault (Fernet · Bearer / Basic / API Key / OAuth2)</span>
+      <button class="btn" onclick="closeModal('modal-creds')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:8px;margin-bottom:8px;">
+        <input id="cred-name" type="text" placeholder="Credential name (e.g. Stripe Live)" />
+        <select id="cred-kind">
+          <option value="bearer">Bearer Token</option>
+          <option value="basic">Basic Auth (User/Pass)</option>
+          <option value="api_key_header">API Key Header</option>
+          <option value="oauth2">OAuth2 (Auto-Refresh)</option>
+        </select>
+      </div>
+      <div id="cred-fields" style="display:grid;gap:8px;margin-bottom:10px;"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+        <span style="font-size:11px;color:var(--muted);">Use the credential name in any HTTP Request node's <b>Credential</b> field.</span>
+        <button class="btn btn-primary" id="btn-save-cred">Save Credential</button>
+      </div>
+      <div id="creds-list"></div>
+    </div>
   </div>
 </div>
 
@@ -424,6 +490,7 @@ const state = {
   draggingNode: null,
   panning: null,
   connecting: null,
+  lastFocusedField: null,
 };
 
 function toast(msg) {
@@ -455,15 +522,17 @@ function applyTransform() {
 
 function renderPalette(filter = '') {
   const q = filter.trim().toLowerCase();
-  const cats = ['Triggers', 'Actions', 'Logic', 'Data'];
+  const cats = ['Triggers', 'Actions', 'Logic', 'Data', 'Plugins'];
+  const searchEl = document.getElementById('palette-search');
+  if (searchEl) searchEl.placeholder = `Search ${state.catalog.length} nodes…`;
   const container = document.getElementById('palette-list');
   container.innerHTML = '';
   for (const cat of cats) {
-    const items = state.catalog.filter(n => n.category === cat && (!q || n.label.toLowerCase().includes(q) || n.description.toLowerCase().includes(q)));
+    const items = state.catalog.filter(n => n.category === cat && (!q || n.label.toLowerCase().includes(q) || n.description.toLowerCase().includes(q) || n.type.toLowerCase().includes(q)));
     if (!items.length) continue;
     const h = document.createElement('div');
     h.className = 'cat-label';
-    h.textContent = cat;
+    h.textContent = `${cat} (${items.length})`;
     container.appendChild(h);
     for (const spec of items) {
       const el = document.createElement('div');
@@ -471,8 +540,8 @@ function renderPalette(filter = '') {
       el.innerHTML = `
         <div class="p-icon" style="background:${spec.color}">${spec.icon}</div>
         <div style="min-width:0;">
-          <div class="p-name">${spec.label}</div>
-          <div class="p-desc">${spec.description}</div>
+          <div class="p-name">${escapeHtml(spec.label)}</div>
+          <div class="p-desc">${escapeHtml(spec.description)}</div>
         </div>`;
       el.onclick = () => addNodeToCanvas(spec);
       container.appendChild(el);
@@ -529,7 +598,9 @@ function renderEdges() {
     const cls = ['edge-path'];
     if (e.sourceHandle === 'true') cls.push('true');
     if (e.sourceHandle === 'false') cls.push('false');
-    if (state.lastExec?.node_results?.[e.target]?.status === 'success') cls.push('active');
+    if (e.sourceHandle === 'error') cls.push('error');
+    const tgtStatus = state.lastExec?.node_results?.[e.target]?.status;
+    if (tgtStatus === 'success' || tgtStatus === 'pinned' || tgtStatus === 'handled_error') cls.push('active');
     p.setAttribute('class', cls.join(' '));
     p.setAttribute('d', bezier(a, b));
     p.title = 'Click to disconnect';
@@ -567,16 +638,24 @@ function renderGraph() {
   for (const n of state.current.nodes) {
     const spec = state.byType[n.type] || { color: '#64748b', icon: '◆', label: n.type, inputs: ['main'], outputs: ['main'] };
     const res = state.lastExec?.node_results?.[n.id];
+    const isPinned = n.pinned_output !== undefined && n.pinned_output !== null;
+    const statusCls = res ? ` status-${res.status}` : (isPinned ? ' status-pinned' : '');
     const el = document.createElement('div');
-    el.className = 'node' + (state.selectedNodeId === n.id ? ' selected' : '') + (res ? ` status-${res.status}` : '');
+    el.className = 'node' + (state.selectedNodeId === n.id ? ' selected' : '') + statusCls;
     el.style.left = n.x + 'px';
     el.style.top = n.y + 'px';
     el.dataset.id = n.id;
 
     let badge = '';
-    if (res) {
+    if (isPinned) {
+      const cnt = res?.output_count ?? Object.values(n.pinned_output || {}).reduce((a, b) => a + (Array.isArray(b) ? b.length : 0), 0);
+      badge = `<div class="node-badge badge-pin">📌 pinned · ${cnt} item${cnt === 1 ? '' : 's'}</div>`;
+    } else if (res) {
       const tries = res.attempts && res.attempts > 1 ? ` · ${res.attempts} tries` : '';
-      if (res.status === 'success') badge = `<div class="node-badge badge-ok">✓ ${res.duration_ms}ms · ${res.output_count} item${res.output_count === 1 ? '' : 's'}${tries}</div>`;
+      if (res.status === 'running') badge = `<div class="node-badge badge-run">● running…</div>`;
+      else if (res.status === 'pinned') badge = `<div class="node-badge badge-pin">📌 pinned · ${res.output_count} item${res.output_count === 1 ? '' : 's'}</div>`;
+      else if (res.status === 'handled_error') badge = `<div class="node-badge badge-warn">⚠ error routed · ${res.duration_ms}ms</div>`;
+      else if (res.status === 'success') badge = `<div class="node-badge badge-ok">✓ ${res.duration_ms}ms · ${res.output_count} item${res.output_count === 1 ? '' : 's'}${tries}</div>`;
       else if (res.status === 'error') badge = `<div class="node-badge badge-err">✕ error${tries}</div>`;
       else badge = `<div class="node-badge badge-skip">○ skipped</div>`;
     }
@@ -640,7 +719,7 @@ function renderGraph() {
       el.appendChild(pout);
       if (outs.length > 1) {
         const lbl = document.createElement('div');
-        lbl.className = 'port-label';
+        lbl.className = `port-label ${handle}`;
         lbl.style.top = (top + 1) + 'px';
         lbl.textContent = handle;
         el.appendChild(lbl);
@@ -671,15 +750,71 @@ function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 }
 
+function collectJsonPaths(obj, prefix = '', depth = 0, out = []) {
+  if (!obj || typeof obj !== 'object' || depth > 2 || out.length >= 16) return out;
+  if (Array.isArray(obj)) {
+    if (obj.length && typeof obj[0] === 'object') collectJsonPaths(obj[0], prefix, depth, out);
+    return out;
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (out.length >= 16) break;
+    const p = prefix ? `${prefix}.${k}` : k;
+    out.push(p);
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      collectJsonPaths(v, p, depth + 1, out);
+    }
+  }
+  return out;
+}
+
+function getUpstreamPaths(node) {
+  if (!state.current) return [];
+  const inEdges = state.current.edges.filter(e => e.target === node.id);
+  const paths = [];
+  for (const e of inEdges) {
+    const res = state.lastExec?.node_results?.[e.source];
+    const items = res?.outputs?.[e.sourceHandle || 'main'] || [];
+    if (items.length && typeof items[0] === 'object') {
+      collectJsonPaths(items[0], '', 0, paths);
+    } else {
+      const srcNode = state.current.nodes.find(x => x.id === e.source);
+      const raw = srcNode?.config?.payload || srcNode?.config?.sample_payload;
+      if (raw) {
+        try { collectJsonPaths(JSON.parse(raw), '', 0, paths); } catch {}
+      }
+    }
+  }
+  return [...new Set(paths)].slice(0, 14);
+}
+
+function insertExpression(expr) {
+  const f = state.lastFocusedField;
+  if (f && f.el && document.body.contains(f.el)) {
+    const el = f.el;
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    el.value = el.value.slice(0, start) + expr + el.value.slice(end);
+    el.focus();
+    el.selectionStart = el.selectionEnd = start + expr.length;
+    el.dispatchEvent(new Event('input'));
+    toast(`Inserted ${expr}`);
+  } else {
+    navigator.clipboard?.writeText(expr).catch(() => {});
+    toast(`Copied ${expr} (click a field first to insert directly)`);
+  }
+}
+
 function renderInspector() {
   const body = document.getElementById('insp-body');
   const delBtn = document.getElementById('btn-del-node');
+  const testBtn = document.getElementById('btn-test-node');
   const title = document.getElementById('insp-title');
   const node = state.current?.nodes?.find(n => n.id === state.selectedNodeId);
 
   if (!node) {
     title.textContent = 'Inspector';
     delBtn.style.display = 'none';
+    testBtn.style.display = 'none';
     body.innerHTML = `<div class="empty-state">Click any node on the canvas to edit its configuration or inspect its JSON output.<br/><br/>Drag from a right-hand output dot to a left-hand input dot to connect nodes.</div>`;
     return;
   }
@@ -687,28 +822,54 @@ function renderInspector() {
   const spec = state.byType[node.type] || { label: node.type, fields: [] };
   title.textContent = node.name || spec.label;
   delBtn.style.display = 'inline-flex';
+  testBtn.style.display = 'inline-flex';
 
   if (state.inspTab === 'output') {
     const res = state.lastExec?.node_results?.[node.id];
-    if (!res) {
-      body.innerHTML = `<div class="empty-state">No execution output yet.<br/>Click <b>▶ Run Workflow</b> to see live results.</div>`;
+    const isPinned = node.pinned_output !== undefined && node.pinned_output !== null;
+    if (!res && !isPinned) {
+      body.innerHTML = `<div class="empty-state">No execution output yet.<br/>Click <b>▶ Test Node</b> or <b>▶ Run</b> to see live results.</div>`;
       return;
     }
+    const displayOutputs = res ? res.outputs : node.pinned_output;
+    const status = res ? res.status : 'pinned';
+    const badgeCls = status === 'success' ? 'badge-ok' : status === 'pinned' ? 'badge-pin' : status === 'handled_error' ? 'badge-warn' : status === 'running' ? 'badge-run' : status === 'error' ? 'badge-err' : 'badge-skip';
     body.innerHTML = `
-      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
-        <span class="node-badge ${res.status === 'success' ? 'badge-ok' : res.status === 'error' ? 'badge-err' : 'badge-skip'}">${res.status.toUpperCase()}</span>
-        <span class="node-badge badge-skip">${res.duration_ms} ms</span>
-        <span class="node-badge badge-skip">in: ${res.input_count} · out: ${res.output_count}</span>
+      <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap;align-items:center;">
+        <span class="node-badge ${badgeCls}">${status.toUpperCase()}</span>
+        ${res ? `<span class="node-badge badge-skip">${res.duration_ms} ms</span>` : ''}
+        ${res ? `<span class="node-badge badge-skip">in: ${res.input_count} · out: ${res.output_count}</span>` : ''}
       </div>
-      ${res.error ? `<div class="json-box" style="border-color:var(--red);color:#fca5a5;margin-bottom:10px;">${escapeHtml(res.error)}</div>` : ''}
-      <div style="font-size:11px;font-weight:700;color:var(--amber);text-transform:uppercase;letter-spacing:0.08em;margin-bottom:6px;">Output Items (by port)</div>
-      <div class="json-box">${escapeHtml(JSON.stringify(res.outputs, null, 2))}</div>
+      <div style="display:flex;gap:6px;margin-bottom:12px;">
+        <button class="btn" id="btn-pin-toggle" style="font-size:11.5px;padding:5px 10px;border-color:rgba(168,85,247,0.45);color:#d8b4fe;">
+          ${isPinned ? '✕ Unpin Output' : '📌 Pin Output'}
+        </button>
+      </div>
+      ${res?.error ? `<div class="json-box" style="border-color:var(--red);color:#fca5a5;margin-bottom:10px;">${escapeHtml(res.error)}</div>` : ''}
+      <div style="font-size:11px;font-weight:700;color:var(--amber);text-transform:uppercase;letter-spacing:0.08em;margin-bottom:6px;">${isPinned ? 'Pinned Output Data' : 'Output Items (by port)'}</div>
+      <div class="json-box">${escapeHtml(JSON.stringify(displayOutputs, null, 2))}</div>
     `;
+    const pinBtn = document.getElementById('btn-pin-toggle');
+    if (pinBtn) {
+      pinBtn.onclick = () => {
+        if (node.pinned_output !== undefined && node.pinned_output !== null) {
+          delete node.pinned_output;
+          toast('Output unpinned — node will execute live');
+        } else if (res?.outputs) {
+          node.pinned_output = JSON.parse(JSON.stringify(res.outputs));
+          toast('Output pinned — future runs skip live call');
+        }
+        renderGraph();
+        renderInspector();
+      };
+    }
     return;
   }
 
   // Config tab
   body.innerHTML = '';
+  state.lastFocusedField = null;
+
   const nameField = document.createElement('div');
   nameField.className = 'field';
   nameField.innerHTML = `<label>Node Name</label><input type="text" value="${escapeHtml(node.name)}" />`;
@@ -718,6 +879,23 @@ function renderInspector() {
     renderGraph();
   };
   body.appendChild(nameField);
+
+  // Clickable $json Expression Picker from upstream node output / trigger payload
+  const upPaths = getUpstreamPaths(node);
+  const picker = document.createElement('div');
+  picker.className = 'expr-picker';
+  const chipsHtml = [
+    ...upPaths.map(p => `<button type="button" class="expr-chip" data-expr="{{ $json.${escapeHtml(p)} }}">$json.${escapeHtml(p)}</button>`),
+    `<button type="button" class="expr-chip" data-expr="{{ $now }}">$now</button>`,
+    `<button type="button" class="expr-chip" data-expr="{{ $secret.GEMINI_API_KEY }}">$secret.KEY</button>`,
+  ].join('');
+  picker.innerHTML = `
+    <div class="expr-picker-title">Expression Picker ${upPaths.length ? '· upstream fields' : '· globals'}</div>
+    <div class="expr-chips">${chipsHtml}</div>`;
+  picker.querySelectorAll('.expr-chip').forEach(btn => {
+    btn.onmousedown = (ev) => { ev.preventDefault(); insertExpression(btn.dataset.expr); };
+  });
+  body.appendChild(picker);
 
   node.config = node.config || {};
   for (const f of (spec.fields || [])) {
@@ -733,20 +911,24 @@ function renderInspector() {
     } else if (f.kind === 'textarea' || f.kind === 'json' || f.kind === 'code') {
       const strVal = typeof val === 'string' ? val : JSON.stringify(val, null, 2);
       wrap.innerHTML = `<label>${escapeHtml(f.label)}</label><textarea class="${f.kind === 'code' || f.kind === 'json' ? 'code' : ''}">${escapeHtml(strVal)}</textarea>`;
-      wrap.querySelector('textarea').oninput = (e) => { node.config[f.name] = e.target.value; };
+      const ta = wrap.querySelector('textarea');
+      ta.onfocus = () => { state.lastFocusedField = { el: ta, node, fieldName: f.name }; };
+      ta.oninput = (e) => { node.config[f.name] = e.target.value; };
     } else if (f.kind === 'number') {
       wrap.innerHTML = `<label>${escapeHtml(f.label)}</label><input type="number" value="${escapeHtml(val)}" />`;
       wrap.querySelector('input').oninput = (e) => { node.config[f.name] = Number(e.target.value); };
     } else {
       wrap.innerHTML = `<label>${escapeHtml(f.label)}</label><input type="text" value="${escapeHtml(val)}" />`;
-      wrap.querySelector('input').oninput = (e) => { node.config[f.name] = e.target.value; };
+      const inp = wrap.querySelector('input');
+      inp.onfocus = () => { state.lastFocusedField = { el: inp, node, fieldName: f.name }; };
+      inp.oninput = (e) => { node.config[f.name] = e.target.value; };
     }
     body.appendChild(wrap);
   }
 
   const hint = document.createElement('div');
   hint.style.cssText = 'font-size:11px;color:var(--dim);line-height:1.5;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);';
-  hint.innerHTML = `Tip: Use <code>{{ $json.field }}</code>, <code>{{ $node["Name"].json.field }}</code>, <code>{{ $secret.KEY }}</code>, or <code>{{ $now }}</code>.`;
+  hint.innerHTML = `Focus any text/JSON field and click an amber chip above to insert <code>{{ $json... }}</code> at cursor.`;
   body.appendChild(hint);
 }
 
@@ -796,7 +978,7 @@ function selectWorkflow(wf) {
   fitView();
 }
 
-async function saveCurrent() {
+async function saveCurrent(opts = {}) {
   if (!state.current) return;
   state.current.name = document.getElementById('wf-name').value.trim() || 'Untitled Workflow';
   state.current.active = document.getElementById('wf-active').checked;
@@ -805,33 +987,105 @@ async function saveCurrent() {
     body: JSON.stringify(state.current),
   });
   state.current = saved;
-  await loadWorkflows(saved.id);
-  toast('Workflow saved to SQLite');
+  const idx = state.workflows.findIndex(w => w.id === saved.id);
+  if (idx >= 0) state.workflows[idx] = saved;
+  const sel = document.getElementById('wf-select');
+  sel.innerHTML = state.workflows.map(w => `<option value="${w.id}">${escapeHtml(w.name)}</option>`).join('');
+  sel.value = saved.id;
+  if (!opts.silent) toast('Workflow saved to SQLite');
 }
 
 async function runCurrent() {
   if (!state.current) return;
   const btn = document.getElementById('btn-run');
   btn.disabled = true;
-  btn.textContent = 'Running…';
+  btn.textContent = 'Streaming…';
   try {
-    await saveCurrent();
-    const exec = await api(`/api/workflows/${state.current.id}/run`, { method: 'POST', body: '{}' });
-    state.lastExec = exec;
-    state.inspTab = 'output';
-    document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
+    await saveCurrent({ silent: true });
+    state.lastExec = { workflow_id: state.current.id, status: 'running', node_results: {} };
     renderGraph();
-    renderInspector();
-    const okCount = Object.values(exec.node_results).filter(r => r.status === 'success').length;
-    document.getElementById('run-summary').innerHTML = exec.status === 'success'
-      ? `<b>✓ Success</b> · ${okCount} nodes executed in ${exec.duration_ms}ms`
-      : `<b style="color:var(--red);">✕ Error</b> · ${escapeHtml(exec.error || 'failed')}`;
-    toast(exec.status === 'success' ? `Executed in ${exec.duration_ms}ms` : 'Workflow finished with error');
+
+    const res = await fetch(`/api/workflows/${state.current.id}/run-stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let finalExec = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const frames = buf.split('\n\n');
+      buf = frames.pop() || '';
+      for (const frame of frames) {
+        const line = frame.split('\n').find(l => l.startsWith('data: '));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.event === 'node_start') {
+          state.lastExec.node_results[ev.node_id] = {
+            node_id: ev.node_id, name: ev.name, status: 'running', duration_ms: 0, output_count: 0, outputs: {},
+          };
+          renderGraph();
+        } else if (ev.event === 'node_done') {
+          state.lastExec.node_results[ev.result.node_id] = ev.result;
+          renderGraph();
+        } else if (ev.event === 'run_done') {
+          finalExec = ev.execution;
+          state.lastExec = finalExec;
+        } else if (ev.event === 'stream_error') {
+          throw new Error(ev.error);
+        }
+      }
+    }
+
+    if (finalExec) {
+      state.inspTab = 'output';
+      document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
+      renderGraph();
+      renderInspector();
+      const ran = Object.values(finalExec.node_results).filter(r => ['success', 'pinned', 'handled_error'].includes(r.status)).length;
+      document.getElementById('run-summary').innerHTML = finalExec.status === 'success'
+        ? `<b>✓ Success</b> · ${ran} nodes executed in ${finalExec.duration_ms}ms`
+        : `<b style="color:var(--red);">✕ Error</b> · ${escapeHtml(finalExec.error || 'failed')}`;
+      toast(finalExec.status === 'success' ? `Streamed ${ran} nodes in ${finalExec.duration_ms}ms` : 'Workflow finished with error');
+    }
   } catch (err) {
     toast(`Run failed: ${err.message}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = '▶ Run Workflow';
+    btn.textContent = '▶ Run';
+  }
+}
+
+async function runSingleSelectedNode() {
+  if (!state.current || !state.selectedNodeId) return;
+  const btn = document.getElementById('btn-test-node');
+  btn.disabled = true;
+  btn.textContent = 'Testing…';
+  try {
+    await saveCurrent({ silent: true });
+    const res = await api(`/api/workflows/${state.current.id}/run-node/${state.selectedNodeId}`, {
+      method: 'POST',
+      body: '{}',
+    });
+    if (!state.lastExec) state.lastExec = { workflow_id: state.current.id, status: res.status, node_results: {} };
+    state.lastExec.node_results[state.selectedNodeId] = res;
+    state.inspTab = 'output';
+    document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
+    renderGraph();
+    renderInspector();
+    toast(res.status === 'success' ? `Node tested in ${res.duration_ms}ms (${res.output_count} items)` : `Node error: ${res.error}`);
+  } catch (err) {
+    toast(`Test failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '▶ Test Node';
   }
 }
 
@@ -874,8 +1128,16 @@ document.getElementById('wf-select').onchange = (e) => {
   if (wf) selectWorkflow(wf);
 };
 document.getElementById('palette-search').oninput = (e) => renderPalette(e.target.value);
-document.getElementById('btn-save').onclick = saveCurrent;
+document.getElementById('btn-reload-plugins').onclick = async () => {
+  const data = await api('/api/plugins/reload', { method: 'POST' });
+  state.catalog = data.nodes;
+  state.byType = Object.fromEntries(state.catalog.map(n => [n.type, n]));
+  renderPalette(document.getElementById('palette-search').value);
+  toast(`Reloaded catalog (${data.count} nodes)`);
+};
+document.getElementById('btn-save').onclick = () => saveCurrent();
 document.getElementById('btn-run').onclick = runCurrent;
+document.getElementById('btn-test-node').onclick = runSingleSelectedNode;
 document.getElementById('btn-new').onclick = async () => {
   const wf = await api('/api/workflows', {
     method: 'POST',
@@ -1077,6 +1339,82 @@ async function refreshSecrets() {
     list.appendChild(row);
   }
 }
+document.getElementById('btn-prune-execs').onclick = async () => {
+  const res = await api('/api/executions/prune?keep=50', { method: 'DELETE' });
+  toast(`Pruned ${res.pruned} old executions`);
+  document.getElementById('btn-history').click();
+};
+
+const CRED_FIELD_DEFS = {
+  bearer: [{ k: 'token', p: 'Bearer token', type: 'password' }],
+  basic: [{ k: 'username', p: 'Username', type: 'text' }, { k: 'password', p: 'Password', type: 'password' }],
+  api_key_header: [{ k: 'header_name', p: 'Header name (e.g. X-API-Key)', type: 'text', def: 'X-API-Key' }, { k: 'api_key', p: 'API Key', type: 'password' }],
+  oauth2: [
+    { k: 'access_token', p: 'Access token (optional if refresh token set)', type: 'password' },
+    { k: 'refresh_token', p: 'Refresh token', type: 'password' },
+    { k: 'token_url', p: 'Token refresh URL (https://...)', type: 'text' },
+    { k: 'client_id', p: 'Client ID', type: 'text' },
+    { k: 'client_secret', p: 'Client Secret', type: 'password' },
+  ],
+};
+
+function renderCredFields() {
+  const kind = document.getElementById('cred-kind').value;
+  const wrap = document.getElementById('cred-fields');
+  wrap.innerHTML = '';
+  for (const f of (CRED_FIELD_DEFS[kind] || [])) {
+    const inp = document.createElement('input');
+    inp.type = f.type;
+    inp.dataset.credKey = f.k;
+    inp.placeholder = f.p;
+    inp.value = f.def || '';
+    wrap.appendChild(inp);
+  }
+}
+document.getElementById('cred-kind').onchange = renderCredFields;
+
+async function refreshCreds() {
+  const data = await api('/api/credentials');
+  const list = document.getElementById('creds-list');
+  if (!data.credentials.length) {
+    list.innerHTML = `<div class="empty-state" style="padding:18px;">No typed credentials saved yet.</div>`;
+    return;
+  }
+  list.innerHTML = '';
+  for (const c of data.credentials) {
+    const row = document.createElement('div');
+    row.className = 'exec-row';
+    row.style.cursor = 'default';
+    row.innerHTML = `
+      <div>
+        <strong>${escapeHtml(c.name)}</strong>
+        <span class="node-badge badge-skip" style="margin:0 0 0 6px;">${escapeHtml(c.kind.toUpperCase())}</span>
+        <div style="font-size:10.5px;color:var(--muted);">ID: <code>${escapeHtml(c.id)}</code> · Updated ${c.updated_at}</div>
+      </div>
+      <button class="btn btn-danger" style="padding:4px 8px;">Delete</button>`;
+    row.querySelector('button').onclick = async () => {
+      await api(`/api/credentials/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+      refreshCreds();
+      toast(`Deleted credential ${c.name}`);
+    };
+    list.appendChild(row);
+  }
+}
+
+document.getElementById('btn-creds').onclick = () => { renderCredFields(); openModal('modal-creds'); refreshCreds(); };
+document.getElementById('btn-save-cred').onclick = async () => {
+  const name = document.getElementById('cred-name').value.trim();
+  const kind = document.getElementById('cred-kind').value;
+  if (!name) return toast('Enter a credential name');
+  const data = {};
+  document.querySelectorAll('#cred-fields input').forEach(inp => { data[inp.dataset.credKey] = inp.value; });
+  await api('/api/credentials', { method: 'POST', body: JSON.stringify({ name, kind, data }) });
+  document.getElementById('cred-name').value = '';
+  renderCredFields();
+  refreshCreds();
+  toast(`Saved ${kind} credential "${name}"`);
+};
+
 document.getElementById('btn-secrets').onclick = () => { openModal('modal-secrets'); refreshSecrets(); };
 document.getElementById('btn-save-secret').onclick = async () => {
   const key = document.getElementById('sec-key').value.trim();

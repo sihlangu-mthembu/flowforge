@@ -276,3 +276,53 @@ def seed_if_empty(store: Store) -> None:
             ],
         }
     )
+
+    store.save_workflow(
+        {
+            "id": "wf_api_quote_calculator",
+            "name": "Quote API — Expressions & Custom 201 Reply (E1/E4)",
+            "description": "Demonstrates E1 arithmetic, JS ternaries, $date math, and E4 Respond to Webhook returning a custom HTTP 201 JSON payload.",
+            "active": True,
+            "settings": {"max_concurrency": 4, "run_timeout_s": 30},
+            "nodes": [
+                {
+                    "id": "q1",
+                    "type": "webhook_trigger",
+                    "name": "Quote Webhook",
+                    "x": 70,
+                    "y": 190,
+                    "config": {
+                        "allowed_methods": "POST",
+                        "sample_payload": '{"client": "Transnet Freight", "subtotal": 12500, "vat_rate": 0.15, "due_days": 14}',
+                    },
+                },
+                {
+                    "id": "q2",
+                    "type": "set_fields",
+                    "name": "Compute VAT & Due Date",
+                    "x": 380,
+                    "y": 190,
+                    "config": {
+                        "fields": '{"client_upper": "{{ upper($json.client) }}", "vat": "{{ round($json.subtotal * $json.vat_rate, 2) }}", "total": "{{ round($json.subtotal * (1 + $json.vat_rate), 2) }}", "tier": "{{ $json.subtotal >= 10000 ? \'enterprise\' : \'standard\' }}", "due_date": "{{ $date($today).plus(days=$json.due_days).format(\'YYYY-MM-DD\') }}"}',
+                        "keep_existing": True,
+                    },
+                },
+                {
+                    "id": "q3",
+                    "type": "respond_webhook",
+                    "name": "Return 201 Quote JSON",
+                    "x": 700,
+                    "y": 190,
+                    "config": {
+                        "status_code": 201,
+                        "headers": '{"Content-Type": "application/json", "X-Powered-By": "FlowForge"}',
+                        "body": '{"ok": true, "client": "{{ $json.client_upper }}", "tier": "{{ $json.tier }}", "vat": "{{ $json.vat }}", "total": "{{ $json.total }}", "due_date": "{{ $json.due_date }}"}',
+                    },
+                },
+            ],
+            "edges": [
+                {"id": "qe1", "source": "q1", "sourceHandle": "main", "target": "q2", "targetHandle": "main"},
+                {"id": "qe2", "source": "q2", "sourceHandle": "main", "target": "q3", "targetHandle": "main"},
+            ],
+        }
+    )

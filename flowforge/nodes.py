@@ -1,17 +1,21 @@
-"""Built-in FlowForge node catalog (19 built-ins) + auto-loaded plugins + async executors."""
+"""Built-in FlowForge node catalog (20 built-ins) + auto-loaded plugins + async executors."""
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import datetime
 import json
 import math
+import operator
 import re
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -19,6 +23,126 @@ from flowforge.expressions import resolve_value
 from flowforge.plugins import load_plugins
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent / "data" / "workspace"
+
+# --- S2: Strict AST-only safe arithmetic evaluator for AI Agent python_eval ---
+_SAFE_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_SAFE_UNARY = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_SAFE_MATH_FUNCS = {"round": round, "min": min, "max": max, "abs": abs, "sum": sum}
+
+
+def safe_eval_arithmetic(expr: str) -> int | float:
+    """Evaluate strictly numeric arithmetic via Python's AST (no attributes, names, or imports)."""
+    raw = str(expr or "").strip()
+    if not raw or len(raw) > 500:
+        raise ValueError("Empty or overly long arithmetic expression")
+    try:
+        tree = ast.parse(raw, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid arithmetic syntax: {exc.msg}") from exc
+
+    def _eval_node(node: ast.AST) -> Any:
+        if isinstance(node, ast.Expression):
+            return _eval_node(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                return node.value
+            raise ValueError(f"Only numeric constants allowed, got {type(node.value).__name__}")
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARY:
+            return _SAFE_UNARY[type(node.op)](_eval_node(node.operand))
+        if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BINOPS:
+            left = _eval_node(node.left)
+            right = _eval_node(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("Exponent magnitude capped at 100")
+            return _SAFE_BINOPS[type(node.op)](left, right)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [_eval_node(el) for el in node.elts]
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_MATH_FUNCS:
+                raise ValueError("Only round, min, max, abs, and sum calls are allowed")
+            if node.keywords:
+                raise ValueError("Keyword arguments are not allowed in python_eval")
+            args = [_eval_node(a) for a in node.args]
+            return _SAFE_MATH_FUNCS[node.func.id](*args)
+        raise ValueError(f"Disallowed syntax in python_eval: {type(node).__name__}")
+
+    result = _eval_node(tree)
+    if not isinstance(result, (int, float)) or isinstance(result, bool):
+        raise ValueError("Arithmetic expression must evaluate to a number")
+    return result
+
+
+# --- S3: Subprocess runner for Python Code node (real timeout + POSIX memory cap) ---
+_PY_CHILD_RUNNER = r"""
+import datetime, json, math, re, sys
+try:
+    import resource
+    limit_mb = int(sys.argv[1]) if len(sys.argv) > 1 else 512
+    if limit_mb > 0:
+        cap = limit_mb * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+except Exception:
+    pass
+
+payload = json.loads(sys.stdin.read())
+items = payload["items"]
+ns = {
+    "items": [dict(i) for i in items],
+    "item": dict(items[0]) if items else {},
+    "json": json,
+    "math": math,
+    "re": re,
+    "datetime": datetime,
+    "result": None,
+}
+try:
+    exec(compile(payload["code"], "<flowforge:code_python>", "exec"), ns, ns)
+    res = ns.get("result")
+    if res is None:
+        res = ns["items"]
+    sys.stdout.write(json.dumps({"ok": True, "result": res}, default=str))
+except Exception as exc:
+    sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+"""
+
+
+async def _run_python_subprocess(code: str, items: list[dict[str, Any]], timeout_s: float = 30.0, memory_mb: int = 512) -> Any:
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _PY_CHILD_RUNNER,
+        str(memory_mb),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    raw_in = json.dumps({"code": code, "items": items}, default=str).encode("utf-8")
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(raw_in), timeout=timeout_s)
+    except asyncio.TimeoutError as exc:
+        try:
+            proc.kill()
+            await proc.wait()
+        except Exception:
+            pass
+        raise TimeoutError(f"Python Code node timed out after {timeout_s:g}s") from exc
+
+    text = stdout.decode("utf-8", errors="replace").strip()
+    if not text:
+        err = stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err or f"Python child process exited with code {proc.returncode}")
+    parsed = json.loads(text)
+    if not parsed.get("ok"):
+        raise RuntimeError(parsed.get("error") or "Python Code node failed")
+    return parsed["result"]
 
 BUILTIN_NODES: list[dict[str, Any]] = [
     # --- Triggers ---
@@ -43,9 +167,10 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "icon": "⚡",
         "inputs": [],
         "outputs": ["main"],
-        "description": "Trigger via live HTTP POST/GET to /webhook/<workflow_id> with optional HMAC/token auth.",
+        "description": "Trigger via live HTTP POST to /webhook/<workflow_id> with optional HMAC/token auth.",
         "fields": [
             {"name": "sample_payload", "label": "Sample payload (for manual test runs)", "kind": "json", "default": '{"event": "invoice.created", "amount": 4200, "customer": "Acme Logistics"}'},
+            {"name": "allowed_methods", "label": "Allowed HTTP methods (default POST only)", "kind": "select", "options": ["POST", "POST,PUT", "GET,POST", "ANY"], "default": "POST"},
             {"name": "webhook_secret", "label": "Auth secret (optional — checks X-Webhook-Secret or X-Hub-Signature-256)", "kind": "text", "default": ""},
         ],
     },
@@ -119,6 +244,22 @@ BUILTIN_NODES: list[dict[str, Any]] = [
             {"name": "base_url", "label": "Base URL (OpenAI-compatible only)", "kind": "text", "default": "https://api.openai.com/v1"},
             {"name": "goal", "label": "Agent objective (supports {{ $json... }})", "kind": "textarea", "default": "Analyze this payload and return a concise JSON decision: {{ $json }}"},
             {"name": "max_steps", "label": "Max tool steps (1-6)", "kind": "number", "default": 4},
+            {"name": "allowed_domains", "label": "http_get allowed domains (comma-separated, blank = any)", "kind": "text", "default": ""},
+        ],
+    },
+    {
+        "type": "respond_webhook",
+        "label": "Respond to Webhook",
+        "category": "Actions",
+        "color": "#fb923c",
+        "icon": "↩",
+        "inputs": ["main"],
+        "outputs": ["main"],
+        "description": "Set the HTTP status code, headers, and response body returned to the webhook caller.",
+        "fields": [
+            {"name": "status_code", "label": "HTTP Status Code", "kind": "number", "default": 200},
+            {"name": "headers", "label": "Response Headers (JSON)", "kind": "json", "default": '{"Content-Type": "application/json"}'},
+            {"name": "body", "label": "Response Body (JSON or expression)", "kind": "json", "default": '{"ok": true}'},
         ],
     },
     {
@@ -161,9 +302,10 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "icon": "🐍",
         "inputs": ["main"],
         "outputs": ["main", "error"],
-        "description": "Transform `items` (list of dicts) using Python and set `result`.",
+        "description": "Runs Python with full access to this machine (child process with timeout).",
         "fields": [
-            {"name": "code", "label": "Python snippet (input: `items`, set `result`)", "kind": "code", "default": "result = [{**it, 'processed': True} for it in items]"},
+            {"name": "code", "label": "Python snippet — runs with full machine access (input: `items`, set `result`)", "kind": "code", "default": "result = [{**it, 'processed': True} for it in items]"},
+            {"name": "timeout_s", "label": "Timeout (seconds, default 30)", "kind": "number", "default": 30},
         ],
     },
     {
@@ -436,13 +578,36 @@ async def execute_node(
     trigger_payload: dict[str, Any] | None = None,
     store: Any = None,
     depth: int = 0,
+    workflow: dict[str, Any] | None = None,
+    execution_id: str = "",
+    webhook_response_cb: Any = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Execute one node (built-in or plugin) and return {output_port: [items...]}."""
     ntype = node["type"]
     cfg = node.get("config") or {}
 
+    def _res(val: Any, item: dict[str, Any], idx: int = 0, field_name: str = "") -> Any:
+        return resolve_value(
+            val,
+            item,
+            node_outputs,
+            secrets,
+            items=items,
+            run_index=idx,
+            workflow=workflow,
+            execution_id=execution_id,
+            field_name=field_name,
+        )
+
     if ntype in _PLUGIN_HANDLERS:
-        ctx = {"node_outputs": node_outputs, "secrets": secrets, "store": store, "depth": depth}
+        ctx = {
+            "node_outputs": node_outputs,
+            "secrets": secrets,
+            "store": store,
+            "depth": depth,
+            "workflow": workflow,
+            "execution_id": execution_id,
+        }
         return await _PLUGIN_HANDLERS[ntype](node, items, ctx)
 
     if ntype == "manual_trigger":
@@ -474,17 +639,17 @@ async def execute_node(
         keep = bool(cfg.get("keep_existing", True))
         raw_fields = _parse_json_or(cfg.get("fields", "{}"), {})
         out = []
-        for item in items:
-            resolved = resolve_value(raw_fields, item, node_outputs, secrets)
+        for idx, item in enumerate(items):
+            resolved = _res(raw_fields, item, idx, "fields")
             out.append({**item, **resolved} if keep else dict(resolved))
         return {"main": out}
 
     if ntype == "if_branch":
         op = str(cfg.get("operator", "gt"))
         trues, falses = [], []
-        for item in items:
-            left = resolve_value(cfg.get("left", ""), item, node_outputs, secrets)
-            right = resolve_value(cfg.get("right", ""), item, node_outputs, secrets)
+        for idx, item in enumerate(items):
+            left = _res(cfg.get("left", ""), item, idx, "left")
+            right = _res(cfg.get("right", ""), item, idx, "right")
             (trues if _eval_condition(left, op, right) else falses).append(item)
         return {"true": trues, "false": falses}
 
@@ -492,8 +657,8 @@ async def execute_node(
         c0 = str(cfg.get("case_0", "")).strip()
         c1 = str(cfg.get("case_1", "")).strip()
         r0, r1, fb = [], [], []
-        for item in items:
-            val = str(resolve_value(cfg.get("value", ""), item, node_outputs, secrets)).strip()
+        for idx, item in enumerate(items):
+            val = str(_res(cfg.get("value", ""), item, idx, "value")).strip()
             if val == c0:
                 r0.append(item)
             elif val == c1:
@@ -505,9 +670,9 @@ async def execute_node(
     if ntype == "filter_items":
         op = str(cfg.get("operator", "equals"))
         kept = []
-        for item in items:
-            left = resolve_value(cfg.get("left", ""), item, node_outputs, secrets)
-            right = resolve_value(cfg.get("right", ""), item, node_outputs, secrets)
+        for idx, item in enumerate(items):
+            left = _res(cfg.get("left", ""), item, idx, "left")
+            right = _res(cfg.get("right", ""), item, idx, "right")
             if _eval_condition(left, op, right):
                 kept.append(item)
         return {"main": kept}
@@ -517,24 +682,53 @@ async def execute_node(
         await asyncio.sleep(secs)
         return {"main": items}
 
+    if ntype == "respond_webhook":
+        status_code = max(100, min(int(cfg.get("status_code") or 200), 599))
+        first_item = items[0] if items else {}
+        headers = _res(_parse_json_or(cfg.get("headers", "{}"), {}), first_item, 0, "headers")
+        raw_body = cfg.get("body", '{"ok": true}')
+        if isinstance(raw_body, str) and raw_body.strip():
+            try:
+                body_parsed = json.loads(raw_body)
+                body = _res(body_parsed, first_item, 0, "body")
+            except ValueError:
+                resolved_body = _res(raw_body, first_item, 0, "body")
+                if isinstance(resolved_body, str):
+                    try:
+                        body = json.loads(resolved_body)
+                    except ValueError:
+                        body = resolved_body
+                else:
+                    body = resolved_body
+        else:
+            body = _res(raw_body, first_item, 0, "body") if raw_body is not None else {"ok": True}
+        resp_spec = {
+            "status_code": status_code,
+            "headers": {str(k): str(v) for k, v in (headers.items() if isinstance(headers, dict) else [])},
+            "body": body,
+        }
+        if callable(webhook_response_cb):
+            webhook_response_cb(resp_spec)
+        return {"main": [{"webhook_responded": True, **resp_spec}]}
+
     if ntype == "http_request":
         method = str(cfg.get("method", "GET")).upper()
         timeout = min(max(float(cfg.get("timeout", 15)), 1.0), 60.0)
         cred_ref = str(cfg.get("credential") or "").strip()
         out = []
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            for item in items:
-                url = str(resolve_value(cfg.get("url", ""), item, node_outputs, secrets)).strip()
+            for idx, item in enumerate(items):
+                url = str(_res(cfg.get("url", ""), item, idx, "url")).strip()
                 if not url:
                     raise ValueError("HTTP Request node requires a URL")
-                headers = resolve_value(_parse_json_or(cfg.get("headers", "{}"), {}), item, node_outputs, secrets)
+                headers = _res(_parse_json_or(cfg.get("headers", "{}"), {}), item, idx, "headers")
                 headers = await _apply_credential_headers(cred_ref, headers, store)
                 raw_body = cfg.get("body", "")
                 json_body = None
                 if isinstance(raw_body, str) and raw_body.strip():
-                    json_body = resolve_value(_parse_json_or(raw_body, {}), item, node_outputs, secrets)
+                    json_body = _res(_parse_json_or(raw_body, {}), item, idx, "body")
                 elif isinstance(raw_body, (dict, list)):
-                    json_body = resolve_value(raw_body, item, node_outputs, secrets)
+                    json_body = _res(raw_body, item, idx, "body")
                 resp = await client.request(method, url, headers=headers, json=json_body)
                 if resp.status_code >= 400:
                     raise httpx.HTTPStatusError(f"HTTP {resp.status_code} from {url}", request=resp.request, response=resp)
@@ -547,29 +741,8 @@ async def execute_node(
 
     if ntype == "code_python":
         code = str(cfg.get("code", "result = items"))
-        safe_builtins = {
-            "len": len, "min": min, "max": max, "sum": sum, "round": round,
-            "abs": abs, "int": int, "float": float, "str": str, "bool": bool,
-            "list": list, "dict": dict, "set": set, "tuple": tuple,
-            "sorted": sorted, "enumerate": enumerate, "zip": zip, "range": range,
-            "any": any, "all": all, "isinstance": isinstance,
-            "Exception": Exception, "RuntimeError": RuntimeError, "ValueError": ValueError,
-            "KeyError": KeyError, "TypeError": TypeError,
-        }
-        ns: dict[str, Any] = {
-            "__builtins__": safe_builtins,
-            "items": [dict(i) for i in items],
-            "item": dict(items[0]) if items else {},
-            "json": json,
-            "math": math,
-            "re": re,
-            "datetime": datetime,
-            "result": None,
-        }
-        exec(compile(code, "<flowforge:code_python>", "exec"), ns, ns)
-        res = ns.get("result")
-        if res is None:
-            res = ns["items"]
+        timeout_s = min(max(float(cfg.get("timeout_s") or 30), 0.2), 120.0)
+        res = await _run_python_subprocess(code, items, timeout_s=timeout_s)
         if isinstance(res, dict):
             return {"main": [res]}
         if isinstance(res, list):
@@ -621,17 +794,19 @@ async def execute_node(
         model = str(cfg.get("model", "gemini-2.5-flash")).strip()
         base_url = str(cfg.get("base_url", "https://api.openai.com/v1"))
         max_steps = max(1, min(int(cfg.get("max_steps") or 4), 6))
+        raw_domains = str(cfg.get("allowed_domains") or "").strip()
+        allowed_domains = {d.strip().lower() for d in raw_domains.split(",") if d.strip()} if raw_domains else set()
         agent_sys = (
             "You are an autonomous FlowForge agent. You may call tools by responding ONLY with JSON: "
-            '{"tool": "http_get", "url": "https://..."} or {"tool": "python_eval", "expr": "1+1"} or {"tool": "now"}. '
+            '{"tool": "http_get", "url": "https://..."} or {"tool": "python_eval", "expr": "2*(3+4)"} or {"tool": "now"}. '
             'When finished, respond ONLY with JSON: {"final": <your answer string or JSON object>}.'
         )
         out = []
-        for item in items:
-            api_key = str(resolve_value(cfg.get("api_key", ""), item, node_outputs, secrets)).strip()
+        for idx, item in enumerate(items):
+            api_key = str(_res(cfg.get("api_key", ""), item, idx, "api_key")).strip()
             if not api_key:
                 raise ValueError("AI Agent node needs an API key. Add GEMINI_API_KEY in the Secrets Vault.")
-            goal = str(resolve_value(cfg.get("goal", ""), item, node_outputs, secrets))
+            goal = str(_res(cfg.get("goal", ""), item, idx, "goal"))
             transcript = [f"Objective: {goal}"]
             tool_log: list[dict[str, Any]] = []
             final_ans: Any = None
@@ -650,10 +825,15 @@ async def execute_node(
                 if tname == "now":
                     obs = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
                 elif tname == "python_eval":
-                    obs = str(eval(str(parsed.get("expr", "")), {"__builtins__": {"round": round, "abs": abs, "min": min, "max": max, "sum": sum, "len": len}}, {}))
+                    obs = str(safe_eval_arithmetic(str(parsed.get("expr", ""))))
                 elif tname == "http_get" and parsed.get("url"):
+                    u = str(parsed["url"])
+                    if allowed_domains:
+                        host = (urlparse(u).hostname or "").lower()
+                        if host not in allowed_domains:
+                            raise ValueError(f"http_get blocked: host '{host}' not in allowed_domains")
                     async with httpx.AsyncClient(timeout=15.0) as client:
-                        r = await client.get(str(parsed["url"]))
+                        r = await client.get(u)
                         obs = r.text[:1500]
                 else:
                     final_ans = parsed

@@ -217,6 +217,20 @@
     font-family: 'JetBrains Mono', monospace; cursor: pointer; transition: all 0.12s;
   }
   .expr-chip:hover { background: rgba(245, 158, 11, 0.2); border-color: var(--amber-lt); }
+  .expr-preview {
+    margin-top: 5px; padding: 5px 8px; border-radius: 6px; font-size: 11px;
+    font-family: 'JetBrains Mono', monospace; background: #070b13;
+    border: 1px solid rgba(34, 197, 94, 0.35); color: #86efac; word-break: break-word;
+  }
+  .expr-preview.err { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+  details.node-settings {
+    margin-top: 12px; padding: 8px 10px; border-radius: 9px;
+    background: rgba(148, 163, 184, 0.05); border: 1px solid var(--border);
+  }
+  details.node-settings summary {
+    cursor: pointer; font-size: 11px; font-weight: 700; color: var(--amber-lt);
+    text-transform: uppercase; letter-spacing: 0.07em;
+  }
 
   /* Bottom HUD */
   .canvas-hud {
@@ -322,6 +336,7 @@
     <button class="btn" id="btn-creds">Credentials</button>
     <button class="btn" id="btn-secrets">Secrets</button>
     <button class="btn" id="btn-save">Save</button>
+    <button class="btn btn-danger" id="btn-stop" style="display:none;">■ Stop</button>
     <button class="btn btn-primary" id="btn-run">▶ Run</button>
   </div>
 </div>
@@ -491,6 +506,7 @@ const state = {
   panning: null,
   connecting: null,
   lastFocusedField: null,
+  runningExecutionId: null,
 };
 
 function toast(msg) {
@@ -897,6 +913,75 @@ function renderInspector() {
   });
   body.appendChild(picker);
 
+  function getUpstreamContext(targetNode) {
+    const inEdges = (state.current?.edges || []).filter(e => e.target === targetNode.id);
+    let firstItem = {};
+    const allItems = [];
+    for (const e of inEdges) {
+      const res = state.lastExec?.node_results?.[e.source];
+      const list = res?.outputs?.[e.sourceHandle || 'main'] || [];
+      if (list.length) {
+        allItems.push(...list);
+      } else {
+        const src = state.current.nodes.find(x => x.id === e.source);
+        const raw = src?.config?.payload || src?.config?.sample_payload;
+        if (raw) { try { const p = JSON.parse(raw); allItems.push(p); } catch {} }
+      }
+    }
+    if (allItems.length) firstItem = allItems[0];
+    const nodeOuts = {};
+    if (state.lastExec?.node_results) {
+      for (const [nid, r] of Object.entries(state.lastExec.node_results)) {
+        const flat = Object.values(r.outputs || {}).flat();
+        nodeOuts[nid] = flat;
+        const nObj = state.current.nodes.find(x => x.id === nid);
+        if (nObj?.name) nodeOuts[nObj.name] = flat;
+      }
+    }
+    return { item: firstItem, items: allItems.length ? allItems : [firstItem], node_outputs: nodeOuts };
+  }
+
+  function attachExprPreview(el, wrap, fieldName) {
+    const prev = document.createElement('div');
+    prev.className = 'expr-preview';
+    prev.style.display = 'none';
+    wrap.appendChild(prev);
+    let timer = null;
+    const refresh = () => {
+      const txt = el.value || '';
+      if (!txt.includes('{{')) { prev.style.display = 'none'; return; }
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        try {
+          const ctx = getUpstreamContext(node);
+          const r = await api('/api/expressions/eval', {
+            method: 'POST',
+            body: JSON.stringify({
+              template: txt,
+              item: ctx.item,
+              items: ctx.items,
+              node_outputs: ctx.node_outputs,
+              workflow_id: state.current?.id || null,
+              field_name: fieldName,
+            }),
+          });
+          prev.style.display = 'block';
+          if (r.ok) {
+            prev.className = 'expr-preview';
+            const shown = typeof r.result === 'string' ? r.result : JSON.stringify(r.result);
+            prev.textContent = `Preview (${r.type}): ${shown.length > 180 ? shown.slice(0, 180) + '…' : shown}`;
+          } else {
+            prev.className = 'expr-preview err';
+            prev.textContent = r.error || 'Expression error';
+          }
+        } catch {}
+      }, 150);
+    };
+    el.addEventListener('input', refresh);
+    el.addEventListener('focus', refresh);
+    if ((el.value || '').includes('{{')) refresh();
+  }
+
   node.config = node.config || {};
   for (const f of (spec.fields || [])) {
     const wrap = document.createElement('div');
@@ -914,6 +999,7 @@ function renderInspector() {
       const ta = wrap.querySelector('textarea');
       ta.onfocus = () => { state.lastFocusedField = { el: ta, node, fieldName: f.name }; };
       ta.oninput = (e) => { node.config[f.name] = e.target.value; };
+      if (f.kind !== 'code') attachExprPreview(ta, wrap, f.name);
     } else if (f.kind === 'number') {
       wrap.innerHTML = `<label>${escapeHtml(f.label)}</label><input type="number" value="${escapeHtml(val)}" />`;
       wrap.querySelector('input').oninput = (e) => { node.config[f.name] = Number(e.target.value); };
@@ -922,13 +1008,57 @@ function renderInspector() {
       const inp = wrap.querySelector('input');
       inp.onfocus = () => { state.lastFocusedField = { el: inp, node, fieldName: f.name }; };
       inp.oninput = (e) => { node.config[f.name] = e.target.value; };
+      attachExprPreview(inp, wrap, f.name);
     }
     body.appendChild(wrap);
   }
 
+  // E2 Per-Node Execution Settings
+  node.settings = node.settings || {};
+  const nsDet = document.createElement('details');
+  nsDet.className = 'node-settings';
+  const curMode = node.settings.run_mode || 'all_items';
+  nsDet.innerHTML = `
+    <summary>Execution Settings</summary>
+    <div style="margin-top:9px;display:grid;gap:8px;">
+      <div>
+        <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">Item Mode</label>
+        <select id="ns-run-mode" style="width:100%;">
+          <option value="all_items" ${curMode === 'all_items' ? 'selected' : ''}>Run once for all items</option>
+          <option value="each_item" ${curMode === 'each_item' ? 'selected' : ''}>Run once for each item</option>
+        </select>
+      </div>
+      <label style="display:flex;align-items:center;gap:7px;font-size:11.5px;cursor:pointer;">
+        <input type="checkbox" id="ns-exec-once" ${node.settings.execute_once ? 'checked' : ''} /> Execute Once (first item only)
+      </label>
+      <label style="display:flex;align-items:center;gap:7px;font-size:11.5px;cursor:pointer;">
+        <input type="checkbox" id="ns-continue-fail" ${node.settings.continue_on_fail ? 'checked' : ''} /> Continue on Fail
+      </label>
+      <label style="display:flex;align-items:center;gap:7px;font-size:11.5px;cursor:pointer;">
+        <input type="checkbox" id="ns-always-out" ${node.settings.always_output_data ? 'checked' : ''} /> Always Output Data
+      </label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div>
+          <label style="display:block;font-size:10.5px;color:var(--muted);margin-bottom:3px;">Timeout (s)</label>
+          <input type="number" id="ns-timeout" placeholder="default" value="${escapeHtml(node.settings.timeout_s ?? '')}" style="width:100%;" />
+        </div>
+        <div>
+          <label style="display:block;font-size:10.5px;color:var(--muted);margin-bottom:3px;">Retries (0-5)</label>
+          <input type="number" id="ns-retries" min="0" max="5" value="${escapeHtml(node.settings.retries ?? node.config.retries ?? 0)}" style="width:100%;" />
+        </div>
+      </div>
+    </div>`;
+  nsDet.querySelector('#ns-run-mode').onchange = (e) => { node.settings.run_mode = e.target.value; };
+  nsDet.querySelector('#ns-exec-once').onchange = (e) => { node.settings.execute_once = e.target.checked; };
+  nsDet.querySelector('#ns-continue-fail').onchange = (e) => { node.settings.continue_on_fail = e.target.checked; };
+  nsDet.querySelector('#ns-always-out').onchange = (e) => { node.settings.always_output_data = e.target.checked; };
+  nsDet.querySelector('#ns-timeout').oninput = (e) => { node.settings.timeout_s = e.target.value ? Number(e.target.value) : null; };
+  nsDet.querySelector('#ns-retries').oninput = (e) => { node.settings.retries = Number(e.target.value || 0); };
+  body.appendChild(nsDet);
+
   const hint = document.createElement('div');
   hint.style.cssText = 'font-size:11px;color:var(--dim);line-height:1.5;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);';
-  hint.innerHTML = `Focus any text/JSON field and click an amber chip above to insert <code>{{ $json... }}</code> at cursor.`;
+  hint.innerHTML = `Supports arithmetic (<code>{{ $json.amount * 1.15 }}</code>), ternaries (<code>? :</code>), <code>$date($today).plus(days=3).format('YYYY-MM-DD')</code>, and <code>$jmespath</code>.`;
   body.appendChild(hint);
 }
 
@@ -998,8 +1128,11 @@ async function saveCurrent(opts = {}) {
 async function runCurrent() {
   if (!state.current) return;
   const btn = document.getElementById('btn-run');
+  const stopBtn = document.getElementById('btn-stop');
   btn.disabled = true;
   btn.textContent = 'Streaming…';
+  stopBtn.style.display = 'inline-flex';
+  state.runningExecutionId = null;
   try {
     await saveCurrent({ silent: true });
     state.lastExec = { workflow_id: state.current.id, status: 'running', node_results: {} };
@@ -1027,7 +1160,9 @@ async function runCurrent() {
         const line = frame.split('\n').find(l => l.startsWith('data: '));
         if (!line) continue;
         const ev = JSON.parse(line.slice(6));
-        if (ev.event === 'node_start') {
+        if (ev.event === 'run_start') {
+          state.runningExecutionId = ev.execution_id;
+        } else if (ev.event === 'node_start') {
           state.lastExec.node_results[ev.node_id] = {
             node_id: ev.node_id, name: ev.name, status: 'running', duration_ms: 0, output_count: 0, outputs: {},
           };
@@ -1052,16 +1187,30 @@ async function runCurrent() {
       const ran = Object.values(finalExec.node_results).filter(r => ['success', 'pinned', 'handled_error'].includes(r.status)).length;
       document.getElementById('run-summary').innerHTML = finalExec.status === 'success'
         ? `<b>✓ Success</b> · ${ran} nodes executed in ${finalExec.duration_ms}ms`
-        : `<b style="color:var(--red);">✕ Error</b> · ${escapeHtml(finalExec.error || 'failed')}`;
-      toast(finalExec.status === 'success' ? `Streamed ${ran} nodes in ${finalExec.duration_ms}ms` : 'Workflow finished with error');
+        : finalExec.status === 'cancelled'
+          ? `<b style="color:var(--orange);">■ Stopped</b> · cancelled by user`
+          : `<b style="color:var(--red);">✕ Error</b> · ${escapeHtml(finalExec.error || 'failed')}`;
+      toast(finalExec.status === 'success' ? `Streamed ${ran} nodes in ${finalExec.duration_ms}ms` : finalExec.status === 'cancelled' ? 'Execution stopped' : 'Workflow finished with error');
     }
   } catch (err) {
     toast(`Run failed: ${err.message}`);
   } finally {
+    state.runningExecutionId = null;
+    stopBtn.style.display = 'none';
     btn.disabled = false;
     btn.textContent = '▶ Run';
   }
 }
+
+document.getElementById('btn-stop').onclick = async () => {
+  if (!state.runningExecutionId) return;
+  try {
+    await api(`/api/executions/${state.runningExecutionId}/cancel`, { method: 'POST' });
+    toast('Stopping execution…');
+  } catch (err) {
+    toast(`Stop failed: ${err.message}`);
+  }
+};
 
 async function runSingleSelectedNode() {
   if (!state.current || !state.selectedNodeId) return;
@@ -1230,17 +1379,36 @@ document.getElementById('btn-send-webhook').onclick = async () => {
   try {
     const bodyText = document.getElementById('wh-test-body').value;
     JSON.parse(bodyText); // validate JSON
-    await saveCurrent();
-    const exec = await api(`/webhook/${state.current.id}`, { method: 'POST', body: bodyText });
+    await saveCurrent({ silent: true });
+    const rawResp = await fetch(`/webhook/${state.current.id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bodyText,
+    });
+    const respData = await rawResp.json().catch(() => ({}));
     closeModal('modal-webhook');
-    state.lastExec = exec;
-    state.inspTab = 'output';
-    document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
-    renderGraph();
-    renderInspector();
-    const okCount = Object.values(exec.node_results).filter(r => r.status === 'success').length;
-    document.getElementById('run-summary').innerHTML = `<b>⚡ Webhook 200</b> · ${okCount} nodes in ${exec.duration_ms}ms`;
-    toast(`Webhook triggered (${exec.duration_ms}ms)`);
+
+    // S5/E3: Webhook returns 202 {execution_id, status} or custom Respond-to-Webhook JSON; load full run from /api/executions
+    let exec = null;
+    if (respData?.execution_id) {
+      for (let i = 0; i < 20; i++) {
+        exec = await api(`/api/executions/${respData.execution_id}`);
+        if (!['queued', 'running'].includes(exec.status)) break;
+        await new Promise(r => setTimeout(r, 150));
+      }
+    } else {
+      const hist = await api(`/api/executions?workflow_id=${state.current.id}&limit=1`);
+      exec = hist.executions?.[0] || null;
+    }
+    if (exec) {
+      state.lastExec = exec;
+      state.inspTab = 'output';
+      document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
+      renderGraph();
+      renderInspector();
+    }
+    document.getElementById('run-summary').innerHTML = `<b>⚡ Webhook HTTP ${rawResp.status}</b> · ${escapeHtml(JSON.stringify(respData).slice(0, 80))}`;
+    toast(`Webhook returned HTTP ${rawResp.status}`);
   } catch (err) {
     toast(`Webhook error: ${err.message}`);
   }

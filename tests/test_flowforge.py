@@ -26,6 +26,7 @@ from flowforge.engine import run_single_node, run_workflow  # noqa: E402
 from flowforge.expressions import resolve_value  # noqa: E402
 from flowforge.importer import import_n8n_workflow  # noqa: E402
 from flowforge.nodes import _apply_credential_headers  # noqa: E402
+from flowforge.queue import JobQueue  # noqa: E402
 from flowforge.seed import seed_if_empty  # noqa: E402
 from flowforge.storage import Store  # noqa: E402
 
@@ -241,108 +242,124 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "test.db"
             orig_store = server.store
+            orig_queue = server.job_queue
             server.store = Store(db_path)
+            server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
             try:
-                client = TestClient(server.app)
+                with TestClient(server.app) as client:
+                    # 20 built-ins + 2 drop-in plugins = 22 nodes
+                    r = client.get("/api/nodes")
+                    self.assertEqual(r.status_code, 200)
+                    nodes = r.json()["nodes"]
+                    self.assertEqual(len(nodes), 22)
+                    self.assertIn("respond_webhook", {n["type"] for n in nodes})
+                    self.assertIn("plugin_csv", {n["type"] for n in nodes})
+                    self.assertIn("plugin_rss_feed", {n["type"] for n in nodes})
 
-                # 19 built-ins + 2 drop-in plugins = 21 nodes
-                r = client.get("/api/nodes")
-                self.assertEqual(r.status_code, 200)
-                nodes = r.json()["nodes"]
-                self.assertEqual(len(nodes), 21)
-                self.assertIn("plugin_csv", {n["type"] for n in nodes})
-                self.assertIn("plugin_rss_feed", {n["type"] for n in nodes})
+                    # Health + Plugin hot-reload
+                    self.assertEqual(client.get("/api/health").json()["nodes"], 22)
+                    self.assertEqual(client.post("/api/plugins/reload").json()["count"], 22)
 
-                # Health + Plugin hot-reload
-                self.assertEqual(client.get("/api/health").json()["nodes"], 21)
-                self.assertEqual(client.post("/api/plugins/reload").json()["count"], 21)
+                    # Typed Credentials CRUD + Header Injection (Bearer, Basic, API Key)
+                    c1 = client.post("/api/credentials", json={"name": "Stripe", "kind": "bearer", "data": {"token": "tok_live_999"}})
+                    self.assertEqual(c1.status_code, 200)
+                    c2 = client.post("/api/credentials", json={"name": "ERP Basic", "kind": "basic", "data": {"username": "ops", "password": "pw"}})
+                    self.assertEqual(c2.status_code, 200)
+                    c3 = client.post("/api/credentials", json={"name": "XKey", "kind": "api_key_header", "data": {"header_name": "X-Custom-Key", "api_key": "k123"}})
+                    self.assertEqual(c3.status_code, 200)
 
-                # Typed Credentials CRUD + Header Injection (Bearer, Basic, API Key)
-                c1 = client.post("/api/credentials", json={"name": "Stripe", "kind": "bearer", "data": {"token": "tok_live_999"}})
-                self.assertEqual(c1.status_code, 200)
-                c2 = client.post("/api/credentials", json={"name": "ERP Basic", "kind": "basic", "data": {"username": "ops", "password": "pw"}})
-                self.assertEqual(c2.status_code, 200)
-                c3 = client.post("/api/credentials", json={"name": "XKey", "kind": "api_key_header", "data": {"header_name": "X-Custom-Key", "api_key": "k123"}})
-                self.assertEqual(c3.status_code, 200)
+                    h_bearer = asyncio.run(_apply_credential_headers("Stripe", {}, server.store))
+                    self.assertEqual(h_bearer["Authorization"], "Bearer tok_live_999")
+                    h_basic = asyncio.run(_apply_credential_headers("ERP Basic", {}, server.store))
+                    self.assertTrue(h_basic["Authorization"].startswith("Basic "))
+                    h_key = asyncio.run(_apply_credential_headers("XKey", {}, server.store))
+                    self.assertEqual(h_key["X-Custom-Key"], "k123")
 
-                h_bearer = asyncio.run(_apply_credential_headers("Stripe", {}, server.store))
-                self.assertEqual(h_bearer["Authorization"], "Bearer tok_live_999")
-                h_basic = asyncio.run(_apply_credential_headers("ERP Basic", {}, server.store))
-                self.assertTrue(h_basic["Authorization"].startswith("Basic "))
-                h_key = asyncio.run(_apply_credential_headers("XKey", {}, server.store))
-                self.assertEqual(h_key["X-Custom-Key"], "k123")
+                    # Verify credentials encrypted at rest (no plaintext in SQLite)
+                    conn = sqlite3.connect(db_path)
+                    try:
+                        raw_cred = conn.execute("SELECT data_enc FROM credentials WHERE name = 'Stripe'").fetchone()[0]
+                    finally:
+                        conn.close()
+                    self.assertTrue(raw_cred.startswith("fernet:"))
+                    self.assertNotIn("tok_live_999", raw_cred)
 
-                # Verify credentials encrypted at rest (no plaintext in SQLite)
-                conn = sqlite3.connect(db_path)
-                try:
-                    raw_cred = conn.execute("SELECT data_enc FROM credentials WHERE name = 'Stripe'").fetchone()[0]
-                finally:
-                    conn.close()
-                self.assertTrue(raw_cred.startswith("fernet:"))
-                self.assertNotIn("tok_live_999", raw_cred)
+                    # Live SSE streaming run on 4th seeded workflow (Parallel + Error Port + Sub-Workflow + CSV Plugin)
+                    with client.stream("POST", "/api/workflows/wf_resilient_parallel/run-stream", json={}) as resp:
+                        self.assertEqual(resp.status_code, 200)
+                        events = []
+                        for line in resp.iter_lines():
+                            if line.startswith("data: "):
+                                events.append(json.loads(line[6:]))
+                    ev_types = [e["event"] for e in events]
+                    self.assertIn("run_start", ev_types)
+                    self.assertIn("node_start", ev_types)
+                    self.assertIn("node_done", ev_types)
+                    self.assertEqual(events[-1]["event"], "run_done")
+                    final_ex = events[-1]["execution"]
+                    self.assertEqual(final_ex["status"], "success")
+                    self.assertEqual(final_ex["node_results"]["r2"]["status"], "handled_error")
+                    self.assertEqual(final_ex["node_results"]["r5"]["status"], "success")
+                    self.assertEqual(final_ex["node_results"]["r5"]["outputs"]["main"][0]["queue"], "manager_approval")
+                    self.assertEqual(final_ex["node_results"]["r6"]["output_count"], 2)
 
-                # Live SSE streaming run on 4th seeded workflow (Parallel + Error Port + Sub-Workflow + CSV Plugin)
-                with client.stream("POST", "/api/workflows/wf_resilient_parallel/run-stream", json={}) as resp:
-                    self.assertEqual(resp.status_code, 200)
-                    events = []
-                    for line in resp.iter_lines():
-                        if line.startswith("data: "):
-                            events.append(json.loads(line[6:]))
-                ev_types = [e["event"] for e in events]
-                self.assertIn("node_start", ev_types)
-                self.assertIn("node_done", ev_types)
-                self.assertEqual(events[-1]["event"], "run_done")
-                final_ex = events[-1]["execution"]
-                self.assertEqual(final_ex["status"], "success")
-                self.assertEqual(final_ex["node_results"]["r2"]["status"], "handled_error")
-                self.assertEqual(final_ex["node_results"]["r5"]["status"], "success")
-                self.assertEqual(final_ex["node_results"]["r5"]["outputs"]["main"][0]["queue"], "manager_approval")
-                self.assertEqual(final_ex["node_results"]["r6"]["output_count"], 2)
+                    # Single-node test endpoint
+                    sn = client.post("/api/workflows/wf_resilient_parallel/run-node/r3", json={})
+                    self.assertEqual(sn.status_code, 200)
+                    self.assertEqual(sn.json()["status"], "success")
+                    self.assertEqual(sn.json()["output_count"], 2)
 
-                # Single-node test endpoint
-                sn = client.post("/api/workflows/wf_resilient_parallel/run-node/r3", json={})
-                self.assertEqual(sn.status_code, 200)
-                self.assertEqual(sn.json()["status"], "success")
-                self.assertEqual(sn.json()["output_count"], 2)
+                    # Webhook HMAC-SHA256 & X-Webhook-Secret authentication
+                    wf_wh = server.store.get_workflow("wf_webhook_triage")
+                    wf_wh["nodes"][0]["config"]["webhook_secret"] = "my_top_secret"
+                    server.store.save_workflow(wf_wh)
 
-                # Webhook HMAC-SHA256 & X-Webhook-Secret authentication
-                wf_wh = server.store.get_workflow("wf_webhook_triage")
-                wf_wh["nodes"][0]["config"]["webhook_secret"] = "my_top_secret"
-                server.store.save_workflow(wf_wh)
+                    # Unauthenticated -> 401
+                    self.assertEqual(client.post("/webhook/wf_webhook_triage", json={"amount": 500}).status_code, 401)
+                    # Direct secret -> 202 queued (S5/E3), wait for job to complete
+                    ok_direct = client.post(
+                        "/webhook/wf_webhook_triage",
+                        json={"invoice_id": "INV-1", "amount": 500},
+                        headers={"X-Webhook-Secret": "my_top_secret"},
+                    )
+                    self.assertEqual(ok_direct.status_code, 202)
+                    ex1_id = ok_direct.json()["execution_id"]
+                    for _ in range(30):
+                        ex1 = client.get(f"/api/executions/{ex1_id}").json()
+                        if ex1["status"] not in ("queued", "running"):
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(ex1["node_results"]["w4"]["outputs"]["main"][0]["queue"], "auto_approved")
+                    # HMAC-SHA256 signature -> 202 queued, wait for completion
+                    raw_payload = json.dumps({"invoice_id": "INV-2", "amount": 9000}).encode("utf-8")
+                    sig = "sha256=" + hmac.new(b"my_top_secret", raw_payload, hashlib.sha256).hexdigest()
+                    ok_hmac = client.post(
+                        "/webhook/wf_webhook_triage",
+                        content=raw_payload,
+                        headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig},
+                    )
+                    self.assertEqual(ok_hmac.status_code, 202)
+                    ex2_id = ok_hmac.json()["execution_id"]
+                    for _ in range(30):
+                        ex2 = client.get(f"/api/executions/{ex2_id}").json()
+                        if ex2["status"] not in ("queued", "running"):
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(ex2["node_results"]["w3"]["outputs"]["main"][0]["queue"], "manager_approval")
 
-                # Unauthenticated -> 401
-                self.assertEqual(client.post("/webhook/wf_webhook_triage", json={"amount": 500}).status_code, 401)
-                # Direct secret -> 200
-                ok_direct = client.post(
-                    "/webhook/wf_webhook_triage",
-                    json={"invoice_id": "INV-1", "amount": 500},
-                    headers={"X-Webhook-Secret": "my_top_secret"},
-                )
-                self.assertEqual(ok_direct.status_code, 200)
-                self.assertEqual(ok_direct.json()["node_results"]["w4"]["outputs"]["main"][0]["queue"], "auto_approved")
-                # HMAC-SHA256 signature -> 200
-                raw_payload = json.dumps({"invoice_id": "INV-2", "amount": 9000}).encode("utf-8")
-                sig = "sha256=" + hmac.new(b"my_top_secret", raw_payload, hashlib.sha256).hexdigest()
-                ok_hmac = client.post(
-                    "/webhook/wf_webhook_triage",
-                    content=raw_payload,
-                    headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig},
-                )
-                self.assertEqual(ok_hmac.status_code, 200)
-                self.assertEqual(ok_hmac.json()["node_results"]["w3"]["outputs"]["main"][0]["queue"], "manager_approval")
+                    # Execution pruning
+                    pruned = client.delete("/api/executions/prune?keep=1")
+                    self.assertEqual(pruned.status_code, 200)
+                    self.assertGreaterEqual(pruned.json()["pruned"], 2)
+                    self.assertEqual(len(client.get("/api/executions").json()["executions"]), 1)
 
-                # Execution pruning
-                pruned = client.delete("/api/executions/prune?keep=1")
-                self.assertEqual(pruned.status_code, 200)
-                self.assertGreaterEqual(pruned.json()["pruned"], 2)
-                self.assertEqual(len(client.get("/api/executions").json()["executions"]), 1)
-
-                # Headless CLI runner
-                rc = cli.main(["--db", str(db_path), "run", "wf_resilient_parallel"])
-                self.assertEqual(rc, 0)
+                    # Headless CLI runner
+                    rc = cli.main(["--db", str(db_path), "run", "wf_resilient_parallel"])
+                    self.assertEqual(rc, 0)
             finally:
                 server.store = orig_store
+                server.job_queue = orig_queue
 
 
 if __name__ == "__main__":

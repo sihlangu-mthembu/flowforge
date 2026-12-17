@@ -17,14 +17,15 @@ DEFAULT_DB = Path(__file__).resolve().parent.parent / "data" / "flowforge.db"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS workflows (
-    id          TEXT PRIMARY KEY,
-    name        TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    active      INTEGER NOT NULL DEFAULT 0,
-    nodes_json  TEXT NOT NULL,
-    edges_json  TEXT NOT NULL,
-    created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    description   TEXT NOT NULL DEFAULT '',
+    active        INTEGER NOT NULL DEFAULT 0,
+    nodes_json    TEXT NOT NULL,
+    edges_json    TEXT NOT NULL,
+    settings_json TEXT NOT NULL DEFAULT '{}',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS executions (
@@ -40,6 +41,20 @@ CREATE TABLE IF NOT EXISTS executions (
     node_results_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_exec_wf ON executions (workflow_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id            TEXT PRIMARY KEY,
+    execution_id  TEXT NOT NULL,
+    workflow_id   TEXT NOT NULL,
+    trigger_type  TEXT NOT NULL,
+    payload_json  TEXT,
+    status        TEXT NOT NULL DEFAULT 'queued',
+    error         TEXT,
+    created_at    TEXT NOT NULL,
+    started_at    TEXT,
+    finished_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS secrets (
     key        TEXT PRIMARY KEY,
@@ -61,6 +76,24 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def redact_secrets(obj: Any, secret_values: list[str]) -> Any:
+    """Recursively replace any stored secret value (len >= 4) with '***' before persistence."""
+    vals = [s for s in secret_values if isinstance(s, str) and len(s) >= 4]
+    if not vals:
+        return obj
+    if isinstance(obj, str):
+        out = obj
+        for s in vals:
+            if s in out:
+                out = out.replace(s, "***")
+        return out
+    if isinstance(obj, list):
+        return [redact_secrets(v, vals) for v in obj]
+    if isinstance(obj, dict):
+        return {k: redact_secrets(v, vals) for k, v in obj.items()}
+    return obj
+
+
 class Store:
     def __init__(self, db_path: Path = DEFAULT_DB) -> None:
         self.db_path = Path(db_path)
@@ -69,6 +102,9 @@ class Store:
         self._fernet = self._load_or_create_fernet()
         with self._conn() as conn:
             conn.executescript(SCHEMA)
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(workflows)").fetchall()}
+            if "settings_json" not in cols:
+                conn.execute("ALTER TABLE workflows ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}'")
 
     def _load_or_create_fernet(self) -> Fernet:
         if self.key_path.exists():
@@ -111,6 +147,7 @@ class Store:
             "active": bool(data.get("active", False)),
             "nodes": data.get("nodes") or [],
             "edges": data.get("edges") or [],
+            "settings": data.get("settings") if isinstance(data.get("settings"), dict) else (existing.get("settings", {}) if existing else {}),
             "created_at": created,
             "updated_at": now,
         }
@@ -118,8 +155,8 @@ class Store:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO workflows
-                    (id, name, description, active, nodes_json, edges_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, name, description, active, nodes_json, edges_json, settings_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     wf["id"],
@@ -128,6 +165,7 @@ class Store:
                     int(wf["active"]),
                     json.dumps(wf["nodes"]),
                     json.dumps(wf["edges"]),
+                    json.dumps(wf["settings"]),
                     wf["created_at"],
                     wf["updated_at"],
                 ),
@@ -143,6 +181,8 @@ class Store:
 
     @staticmethod
     def _row_to_workflow(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        settings = json.loads(row["settings_json"]) if "settings_json" in keys and row["settings_json"] else {}
         return {
             "id": row["id"],
             "name": row["name"],
@@ -150,6 +190,7 @@ class Store:
             "active": bool(row["active"]),
             "nodes": json.loads(row["nodes_json"]),
             "edges": json.loads(row["edges_json"]),
+            "settings": settings,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -157,11 +198,14 @@ class Store:
     # --- Executions ---
     def save_execution(self, rec: dict[str, Any]) -> dict[str, Any]:
         ex_id = str(rec.get("id") or f"ex_{uuid.uuid4().hex[:10]}")
-        out = {**rec, "id": ex_id}
+        secret_vals = list(self.get_secrets_map().values())
+        clean_results = redact_secrets(rec.get("node_results") or {}, secret_vals)
+        clean_err = redact_secrets(rec.get("error"), secret_vals)
+        out = {**rec, "id": ex_id, "node_results": clean_results, "error": clean_err}
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT INTO executions
+                INSERT OR REPLACE INTO executions
                     (id, workflow_id, workflow_name, trigger_type, status, error,
                      started_at, finished_at, duration_ms, node_results_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -181,6 +225,72 @@ class Store:
             )
             conn.commit()
         return out
+
+    # --- Durable SQLite Job Queue (E3) ---
+    def enqueue_job(
+        self,
+        workflow_id: str,
+        workflow_name: str,
+        trigger_type: str,
+        payload: dict[str, Any] | None = None,
+        execution_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = _now()
+        job_id = f"job_{uuid.uuid4().hex[:10]}"
+        ex_id = str(execution_id or f"ex_{uuid.uuid4().hex[:10]}")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO executions
+                    (id, workflow_id, workflow_name, trigger_type, status, error,
+                     started_at, finished_at, duration_ms, node_results_json)
+                VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, 0.0, '{}')
+                """,
+                (ex_id, workflow_id, workflow_name, trigger_type, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO jobs (id, execution_id, workflow_id, trigger_type, payload_json, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'queued', ?)
+                """,
+                (job_id, ex_id, workflow_id, trigger_type, json.dumps(payload) if payload is not None else None, now),
+            )
+        return {"job_id": job_id, "execution_id": ex_id, "workflow_id": workflow_id, "status": "queued"}
+
+    def list_queued_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_job_running(self, job_id: str, execution_id: str) -> None:
+        now = _now()
+        with self._conn() as conn:
+            conn.execute("UPDATE jobs SET status = 'running', started_at = ? WHERE id = ?", (now, job_id))
+            conn.execute("UPDATE executions SET status = 'running', started_at = ? WHERE id = ?", (now, execution_id))
+
+    def finish_job(self, job_id: str, status: str, error: str | None = None) -> None:
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?",
+                (status, error, now, job_id),
+            )
+
+    def mark_interrupted_on_startup(self) -> int:
+        now = _now()
+        with self._conn() as conn:
+            cur1 = conn.execute(
+                "UPDATE jobs SET status = 'interrupted', error = 'Server restarted while running', finished_at = ? WHERE status IN ('queued', 'running')",
+                (now,),
+            )
+            cur2 = conn.execute(
+                "UPDATE executions SET status = 'interrupted', error = 'Server restarted while running', finished_at = ? WHERE status IN ('queued', 'running')",
+                (now,),
+            )
+            return max(cur1.rowcount, cur2.rowcount)
 
     def list_executions(self, workflow_id: str | None = None, limit: int = 40) -> list[dict[str, Any]]:
         with self._conn() as conn:

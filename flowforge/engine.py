@@ -1,9 +1,10 @@
-"""Parallel DAG execution engine with live SSE events, error ports, pinning, and retries."""
+"""Per-node async DAG execution engine with futures, semaphore concurrency, node settings, SSE, and cancellation."""
 
 from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
@@ -13,9 +14,11 @@ from flowforge.nodes import NODE_BY_TYPE, execute_node
 TRIGGER_TYPES = {"manual_trigger", "webhook_trigger", "schedule_trigger"}
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
+DEFAULT_NODE_CONCURRENCY = 8
 
-def _topological_waves(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> list[list[str]]:
-    """Group nodes into topological levels so independent branches execute concurrently."""
+
+def _validate_acyclic(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
+    """Reject graphs containing cycles via Kahn's algorithm."""
     ids = [n["id"] for n in nodes]
     id_set = set(ids)
     indeg: dict[str, int] = {nid: 0 for nid in ids}
@@ -28,22 +31,27 @@ def _topological_waves(nodes: list[dict[str, Any]], edges: list[dict[str, Any]])
             indeg[dst] += 1
 
     ready = [nid for nid in ids if indeg[nid] == 0]
-    waves: list[list[str]] = []
     seen = 0
     while ready:
-        waves.append(ready)
-        seen += len(ready)
-        nxt_ready: list[str] = []
-        for nid in ready:
-            for dst in adj[nid]:
-                indeg[dst] -= 1
-                if indeg[dst] == 0:
-                    nxt_ready.append(dst)
-        ready = nxt_ready
+        cur = ready.pop()
+        seen += 1
+        for dst in adj[cur]:
+            indeg[dst] -= 1
+            if indeg[dst] == 0:
+                ready.append(dst)
 
     if seen != len(ids):
         raise ValueError("Workflow contains a cycle; DAG execution requires an acyclic graph.")
-    return waves
+
+
+def _node_opt(node: dict[str, Any], key: str, default: Any = None) -> Any:
+    settings = node.get("settings") or {}
+    if key in settings and settings[key] is not None and settings[key] != "":
+        return settings[key]
+    cfg = node.get("config") or {}
+    if key in cfg and cfg[key] is not None and cfg[key] != "":
+        return cfg[key]
+    return default
 
 
 async def run_workflow(
@@ -54,8 +62,14 @@ async def run_workflow(
     store: Any = None,
     depth: int = 0,
     on_event: EventCallback | None = None,
+    *,
+    execution_id: str | None = None,
+    max_node_concurrency: int = DEFAULT_NODE_CONCURRENCY,
+    webhook_response_cb: Callable[[dict[str, Any]], None] | None = None,
+    run_timeout_s: float | None = None,
 ) -> dict[str, Any]:
-    """Execute a workflow graph wave-by-wave (parallel branches) and return full telemetry."""
+    """Execute a DAG by scheduling each node on its parents' futures (no wave barrier)."""
+    ex_id = str(execution_id or f"ex_{uuid.uuid4().hex[:10]}")
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.perf_counter()
 
@@ -63,185 +77,295 @@ async def run_workflow(
     edges: list[dict[str, Any]] = workflow.get("edges") or []
     by_id = {n["id"]: n for n in nodes}
 
+    _validate_acyclic(nodes, edges)
+
     incoming: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    parents: dict[str, set[str]] = defaultdict(set)
     outgoing_handles: dict[str, set[str]] = defaultdict(set)
     for e in edges:
-        if e.get("source") in by_id and e.get("target") in by_id:
-            incoming[e["target"]].append(e)
-            outgoing_handles[e["source"]].add(e.get("sourceHandle") or "main")
-
-    waves = _topological_waves(nodes, edges)
+        src, dst = e.get("source"), e.get("target")
+        if src in by_id and dst in by_id:
+            incoming[dst].append(e)
+            parents[dst].add(src)
+            outgoing_handles[src].add(e.get("sourceHandle") or "main")
 
     port_outputs: dict[str, dict[str, list[dict[str, Any]]]] = {}
     named_outputs: dict[str, list[dict[str, Any]]] = {}
     node_results: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
+    captured_wh_response: dict[str, Any] | None = None
+
+    def _on_wh_response(spec: dict[str, Any]) -> None:
+        nonlocal captured_wh_response
+        captured_wh_response = spec
+        if webhook_response_cb is not None:
+            webhook_response_cb(spec)
+
+    done_events: dict[str, asyncio.Event] = {nid: asyncio.Event() for nid in by_id}
+    sem = asyncio.Semaphore(max(1, int(max_node_concurrency)))
 
     async def _emit(ev: dict[str, Any]) -> None:
         if on_event is not None:
             await on_event(ev)
 
+    async def _exec_with_settings(
+        node: dict[str, Any],
+        in_items: list[dict[str, Any]],
+        is_trigger: bool,
+    ) -> dict[str, list[dict[str, Any]]]:
+        run_mode = str(_node_opt(node, "run_mode", "all_items"))
+        execute_once = bool(_node_opt(node, "execute_once", False))
+        timeout_raw = _node_opt(node, "timeout_s", None)
+        node_timeout = float(timeout_raw) if timeout_raw is not None and float(timeout_raw) > 0 else None
+
+        async def _call(batch: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+            coro = execute_node(
+                node,
+                batch,
+                named_outputs,
+                secrets,
+                trigger_payload=trigger_payload if is_trigger else None,
+                store=store,
+                depth=depth,
+                workflow=workflow,
+                execution_id=ex_id,
+                webhook_response_cb=_on_wh_response,
+            )
+            if node_timeout is not None and node["type"] != "code_python":
+                return await asyncio.wait_for(coro, timeout=node_timeout)
+            return await coro
+
+        if execute_once and len(in_items) > 1:
+            return await _call([in_items[0]])
+        if run_mode == "each_item" and not is_trigger and len(in_items) > 1:
+            merged: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for single in in_items:
+                part = await _call([single])
+                for port_name, port_items in part.items():
+                    merged[port_name].extend(port_items)
+            return dict(merged)
+        return await _call(in_items)
+
     async def _run_one(nid: str) -> None:
-        node = by_id[nid]
-        ntype = node["type"]
-        label = node.get("name") or NODE_BY_TYPE.get(ntype, {}).get("label", ntype)
-        is_trigger = ntype in TRIGGER_TYPES
+        try:
+            # Wait ONLY for direct parents, never unrelated slow branches!
+            if parents[nid]:
+                await asyncio.gather(*(done_events[p].wait() for p in parents[nid]))
 
-        # Gather incoming items
-        if is_trigger:
-            in_items = [{}]
-        else:
-            in_items = []
-            for edge in incoming[nid]:
-                src_id = edge["source"]
-                handle = edge.get("sourceHandle") or "main"
-                in_items.extend(port_outputs.get(src_id, {}).get(handle, []))
+            node = by_id[nid]
+            ntype = node["type"]
+            label = node.get("name") or NODE_BY_TYPE.get(ntype, {}).get("label", ntype)
+            is_trigger = ntype in TRIGGER_TYPES
 
-            if not in_items:
+            if is_trigger:
+                in_items = [{}]
+            else:
+                in_items = []
+                for edge in incoming[nid]:
+                    src_id = edge["source"]
+                    handle = edge.get("sourceHandle") or "main"
+                    in_items.extend(port_outputs.get(src_id, {}).get(handle, []))
+
+                if not in_items:
+                    rec = {
+                        "node_id": nid,
+                        "name": label,
+                        "type": ntype,
+                        "status": "skipped",
+                        "attempts": 0,
+                        "duration_ms": 0.0,
+                        "finished_offset_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "input_count": 0,
+                        "output_count": 0,
+                        "outputs": {},
+                        "error": None,
+                    }
+                    node_results[nid] = rec
+                    port_outputs[nid] = {}
+                    await _emit({"event": "node_done", "result": rec})
+                    return
+
+            # Pinned output short-circuit
+            pinned = node.get("pinned_output")
+            if pinned is not None:
+                pinned_ports = (
+                    pinned
+                    if isinstance(pinned, dict) and all(isinstance(v, list) for v in pinned.values())
+                    else {"main": pinned if isinstance(pinned, list) else [pinned]}
+                )
+                flat = [it for plist in pinned_ports.values() for it in plist]
+                port_outputs[nid] = pinned_ports
+                named_outputs[label] = flat
+                named_outputs[nid] = flat
                 rec = {
                     "node_id": nid,
                     "name": label,
                     "type": ntype,
-                    "status": "skipped",
+                    "status": "pinned",
                     "attempts": 0,
-                    "duration_ms": 0,
-                    "input_count": 0,
-                    "output_count": 0,
-                    "outputs": {},
+                    "duration_ms": 0.0,
+                    "finished_offset_ms": round((time.perf_counter() - t0) * 1000, 1),
+                    "input_count": 0 if is_trigger else len(in_items),
+                    "output_count": len(flat),
+                    "outputs": pinned_ports,
                     "error": None,
                 }
                 node_results[nid] = rec
-                port_outputs[nid] = {}
                 await _emit({"event": "node_done", "result": rec})
                 return
 
-        # Pinned output short-circuit (zero external calls!)
-        pinned = node.get("pinned_output")
-        if pinned is not None:
-            pinned_ports = pinned if isinstance(pinned, dict) and all(isinstance(v, list) for v in pinned.values()) else {"main": pinned if isinstance(pinned, list) else [pinned]}
-            flat = [it for plist in pinned_ports.values() for it in plist]
-            port_outputs[nid] = pinned_ports
-            named_outputs[label] = flat
-            named_outputs[nid] = flat
-            rec = {
-                "node_id": nid,
-                "name": label,
-                "type": ntype,
-                "status": "pinned",
-                "attempts": 0,
-                "duration_ms": 0.0,
-                "input_count": 0 if is_trigger else len(in_items),
-                "output_count": len(flat),
-                "outputs": pinned_ports,
-                "error": None,
-            }
-            node_results[nid] = rec
-            await _emit({"event": "node_done", "result": rec})
-            return
+            async with sem:
+                await _emit({"event": "node_start", "node_id": nid, "name": label})
 
-        await _emit({"event": "node_start", "node_id": nid, "name": label})
+                nt0 = time.perf_counter()
+                max_retries = min(max(int(_node_opt(node, "retries", 0) or 0), 0), 5)
+                retry_delay = min(max(float(_node_opt(node, "retry_delay_s", 0.5) or 0.5), 0.1), 10.0)
+                continue_on_fail = bool(_node_opt(node, "continue_on_fail", False))
+                always_output_data = bool(_node_opt(node, "always_output_data", False))
 
-        nt0 = time.perf_counter()
-        cfg = node.get("config") or {}
-        max_retries = min(max(int(cfg.get("retries") or 0), 0), 5)
-        retry_delay = min(max(float(cfg.get("retry_delay_s") or 0.5), 0.1), 10.0)
-        attempts = 0
-        last_exc: Exception | None = None
-        outputs: dict[str, list[dict[str, Any]]] | None = None
+                attempts = 0
+                last_exc: Exception | None = None
+                outputs: dict[str, list[dict[str, Any]]] | None = None
 
-        while attempts <= max_retries:
-            attempts += 1
-            try:
-                outputs = await execute_node(
-                    node,
-                    in_items,
-                    named_outputs,
-                    secrets,
-                    trigger_payload=trigger_payload if is_trigger else None,
-                    store=store,
-                    depth=depth,
-                )
-                last_exc = None
-                break
-            except Exception as exc:
-                last_exc = exc
-                if attempts <= max_retries:
-                    await asyncio.sleep(retry_delay * (2 ** (attempts - 1)))
+                while attempts <= max_retries:
+                    attempts += 1
+                    try:
+                        outputs = await _exec_with_settings(node, in_items, is_trigger)
+                        last_exc = None
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempts <= max_retries:
+                            await asyncio.sleep(retry_delay * (2 ** (attempts - 1)))
 
-        dur_ms = round((time.perf_counter() - nt0) * 1000, 1)
-        if last_exc is None and outputs is not None:
-            port_outputs[nid] = outputs
-            flat = [it for port_items in outputs.values() for it in port_items]
-            named_outputs[label] = flat
-            named_outputs[nid] = flat
-            rec = {
-                "node_id": nid,
-                "name": label,
-                "type": ntype,
-                "status": "success",
-                "attempts": attempts,
-                "duration_ms": dur_ms,
-                "input_count": 0 if is_trigger else len(in_items),
-                "output_count": len(flat),
-                "outputs": outputs,
-                "error": None,
-            }
-            node_results[nid] = rec
-            await _emit({"event": "node_done", "result": rec})
+                dur_ms = round((time.perf_counter() - nt0) * 1000, 1)
+                fin_off = round((time.perf_counter() - t0) * 1000, 1)
+
+                if last_exc is None and outputs is not None:
+                    flat = [it for port_items in outputs.values() for it in port_items]
+                    if always_output_data and not flat:
+                        outputs = {"main": [{}]}
+                        flat = [{}]
+                    port_outputs[nid] = outputs
+                    named_outputs[label] = flat
+                    named_outputs[nid] = flat
+                    rec = {
+                        "node_id": nid,
+                        "name": label,
+                        "type": ntype,
+                        "status": "success",
+                        "attempts": attempts,
+                        "duration_ms": dur_ms,
+                        "finished_offset_ms": fin_off,
+                        "input_count": 0 if is_trigger else len(in_items),
+                        "output_count": len(flat),
+                        "outputs": outputs,
+                        "error": None,
+                    }
+                    node_results[nid] = rec
+                    await _emit({"event": "node_done", "result": rec})
+                else:
+                    err_msg = f"{type(last_exc).__name__}: {last_exc}"
+                    has_error_edge = "error" in outgoing_handles.get(nid, set())
+                    if has_error_edge:
+                        err_items = [{"error": err_msg, "node": label, "node_id": nid, "input": it} for it in in_items]
+                        port_outputs[nid] = {"error": err_items}
+                        named_outputs[label] = err_items
+                        named_outputs[nid] = err_items
+                        rec = {
+                            "node_id": nid,
+                            "name": label,
+                            "type": ntype,
+                            "status": "handled_error",
+                            "attempts": attempts,
+                            "duration_ms": dur_ms,
+                            "finished_offset_ms": fin_off,
+                            "input_count": 0 if is_trigger else len(in_items),
+                            "output_count": len(err_items),
+                            "outputs": {"error": err_items},
+                            "error": err_msg,
+                        }
+                    elif continue_on_fail:
+                        err_items = [{"error": err_msg, "node": label, "node_id": nid, "input": it} for it in in_items]
+                        port_outputs[nid] = {"main": err_items}
+                        named_outputs[label] = err_items
+                        named_outputs[nid] = err_items
+                        rec = {
+                            "node_id": nid,
+                            "name": label,
+                            "type": ntype,
+                            "status": "handled_error",
+                            "attempts": attempts,
+                            "duration_ms": dur_ms,
+                            "finished_offset_ms": fin_off,
+                            "input_count": 0 if is_trigger else len(in_items),
+                            "output_count": len(err_items),
+                            "outputs": {"main": err_items},
+                            "error": err_msg,
+                        }
+                    else:
+                        errors.append(f"{label}: {err_msg}")
+                        port_outputs[nid] = {}
+                        rec = {
+                            "node_id": nid,
+                            "name": label,
+                            "type": ntype,
+                            "status": "error",
+                            "attempts": attempts,
+                            "duration_ms": dur_ms,
+                            "finished_offset_ms": fin_off,
+                            "input_count": 0 if is_trigger else len(in_items),
+                            "output_count": 0,
+                            "outputs": {},
+                            "error": err_msg,
+                        }
+                    node_results[nid] = rec
+                    await _emit({"event": "node_done", "result": rec})
+        finally:
+            done_events[nid].set()
+
+    tasks = [asyncio.create_task(_run_one(nid)) for nid in by_id]
+    status = "success"
+    err_summary: str | None = None
+    try:
+        if run_timeout_s is not None and run_timeout_s > 0:
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=run_timeout_s)
         else:
-            err_msg = f"{type(last_exc).__name__}: {last_exc}"
-            has_error_edge = "error" in outgoing_handles.get(nid, set())
-            if has_error_edge:
-                err_items = [{"error": err_msg, "node": label, "node_id": nid, "input": it} for it in in_items]
-                port_outputs[nid] = {"error": err_items}
-                named_outputs[label] = err_items
-                named_outputs[nid] = err_items
-                rec = {
-                    "node_id": nid,
-                    "name": label,
-                    "type": ntype,
-                    "status": "handled_error",
-                    "attempts": attempts,
-                    "duration_ms": dur_ms,
-                    "input_count": 0 if is_trigger else len(in_items),
-                    "output_count": len(err_items),
-                    "outputs": {"error": err_items},
-                    "error": err_msg,
-                }
-            else:
-                errors.append(f"{label}: {err_msg}")
-                port_outputs[nid] = {}
-                rec = {
-                    "node_id": nid,
-                    "name": label,
-                    "type": ntype,
-                    "status": "error",
-                    "attempts": attempts,
-                    "duration_ms": dur_ms,
-                    "input_count": 0 if is_trigger else len(in_items),
-                    "output_count": 0,
-                    "outputs": {},
-                    "error": err_msg,
-                }
-            node_results[nid] = rec
-            await _emit({"event": "node_done", "result": rec})
-
-    for wave in waves:
-        await asyncio.gather(*(_run_one(nid) for nid in wave))
+            await asyncio.gather(*tasks)
+        if errors:
+            status = "error"
+            err_summary = "; ".join(errors)
+    except asyncio.TimeoutError:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        status = "error"
+        err_summary = f"Workflow timed out after {run_timeout_s:g}s"
+    except asyncio.CancelledError:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        status = "cancelled"
+        err_summary = "Execution stopped by user"
 
     finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     total_ms = round((time.perf_counter() - t0) * 1000, 1)
-    result = {
+    result: dict[str, Any] = {
+        "id": ex_id,
         "workflow_id": workflow["id"],
         "workflow_name": workflow.get("name", "Untitled"),
         "trigger_type": trigger_type,
-        "status": "error" if errors else "success",
-        "error": "; ".join(errors) if errors else None,
+        "status": status,
+        "error": err_summary,
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_ms": total_ms,
         "node_results": node_results,
     }
+    if captured_wh_response is not None:
+        result["webhook_response"] = captured_wh_response
     await _emit({"event": "run_done", "execution": result})
     return result
 
@@ -270,6 +394,8 @@ async def run_single_node(
             prior_node_outputs or {},
             secrets,
             store=store,
+            workflow=workflow,
+            execution_id="single_node_test",
         )
         flat = [it for plist in outputs.values() for it in plist]
         return {

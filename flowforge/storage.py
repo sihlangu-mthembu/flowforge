@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import base64
+import getpass
 import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -16,6 +17,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from flowforge.binary import cleanup_execution_binaries
 
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "data" / "flowforge.db"
+DEFAULT_MAX_NODE_BYTES = 1_000_000  # E9: 1 MB per-node stored output cap
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS workflows (
@@ -31,18 +33,30 @@ CREATE TABLE IF NOT EXISTS workflows (
 );
 
 CREATE TABLE IF NOT EXISTS executions (
-    id                TEXT PRIMARY KEY,
-    workflow_id       TEXT NOT NULL,
-    workflow_name     TEXT NOT NULL,
-    trigger_type      TEXT NOT NULL,
-    status            TEXT NOT NULL,
-    error             TEXT,
-    started_at        TEXT NOT NULL,
-    finished_at       TEXT NOT NULL,
-    duration_ms       REAL NOT NULL,
-    node_results_json TEXT NOT NULL
+    id                   TEXT PRIMARY KEY,
+    workflow_id          TEXT NOT NULL,
+    workflow_name        TEXT NOT NULL,
+    trigger_type         TEXT NOT NULL,
+    status               TEXT NOT NULL,
+    error                TEXT,
+    started_at           TEXT NOT NULL,
+    finished_at          TEXT NOT NULL,
+    duration_ms          REAL NOT NULL,
+    node_results_json    TEXT NOT NULL,
+    trigger_payload_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_exec_wf ON executions (workflow_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS workflow_versions (
+    id            TEXT PRIMARY KEY,
+    workflow_id   TEXT NOT NULL,
+    version_num   INTEGER NOT NULL,
+    author        TEXT NOT NULL,
+    summary       TEXT NOT NULL DEFAULT '',
+    snapshot_json TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wf_ver ON workflow_versions (workflow_id, version_num DESC);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id            TEXT PRIMARY KEY,
@@ -130,9 +144,83 @@ def redact_secrets(obj: Any, secret_values: list[str]) -> Any:
     return obj
 
 
+def canonical_workflow_dict(wf: dict[str, Any]) -> dict[str, Any]:
+    """Stable, git-diffable workflow representation (strips ephemeral timestamps)."""
+    return {
+        "active": bool(wf.get("active", False)),
+        "description": str(wf.get("description") or ""),
+        "edges": wf.get("edges") or [],
+        "id": str(wf.get("id") or ""),
+        "name": str(wf.get("name") or "Untitled Workflow"),
+        "nodes": wf.get("nodes") or [],
+        "settings": wf.get("settings") if isinstance(wf.get("settings"), dict) else {},
+    }
+
+
+def canonical_workflow_json(wf: dict[str, Any]) -> str:
+    """Byte-identical canonical JSON representation for git diffs (E8)."""
+    return json.dumps(canonical_workflow_dict(wf), indent=2, sort_keys=True) + "\n"
+
+
+def _diff_summary(prev: dict[str, Any] | None, cur: dict[str, Any]) -> str:
+    if prev is None:
+        return f"Initial version ({len(cur.get('nodes', []))} nodes, {len(cur.get('edges', []))} edges)"
+    p_nodes = {n["id"]: n for n in (prev.get("nodes") or [])}
+    c_nodes = {n["id"]: n for n in (cur.get("nodes") or [])}
+    added = len(set(c_nodes) - set(p_nodes))
+    removed = len(set(p_nodes) - set(c_nodes))
+    edited = sum(1 for k in (set(c_nodes) & set(p_nodes)) if c_nodes[k] != p_nodes[k])
+    e_delta = len(cur.get("edges") or []) - len(prev.get("edges") or [])
+    parts = []
+    if added:
+        parts.append(f"+{added} node{'s' if added != 1 else ''}")
+    if removed:
+        parts.append(f"-{removed} node{'s' if removed != 1 else ''}")
+    if edited:
+        parts.append(f"~{edited} edited")
+    if e_delta:
+        parts.append(f"{e_delta:+d} edge{'s' if abs(e_delta) != 1 else ''}")
+    if prev.get("name") != cur.get("name"):
+        parts.append("renamed")
+    if (prev.get("settings") or {}) != (cur.get("settings") or {}):
+        parts.append("settings updated")
+    return ", ".join(parts) or "metadata updated"
+
+
+def _truncate_node_results(node_results: dict[str, Any], max_bytes: int = DEFAULT_MAX_NODE_BYTES) -> dict[str, Any]:
+    """E9: Cap stored output data per node (default 1 MB) with a clear truncation note."""
+    out: dict[str, Any] = {}
+    for nid, rec in (node_results or {}).items():
+        if not isinstance(rec, dict):
+            out[nid] = rec
+            continue
+        raw = json.dumps(rec, default=str).encode("utf-8")
+        if len(raw) <= max_bytes:
+            out[nid] = rec
+            continue
+        slim = {
+            **rec,
+            "outputs": {
+                port: [
+                    {
+                        "_truncated": True,
+                        "note": f"Output exceeded {max_bytes} byte cap ({len(raw)} bytes); truncated for storage.",
+                        "preview": json.dumps(plist[:1], default=str)[:500],
+                    }
+                ]
+                for port, plist in (rec.get("outputs") or {}).items()
+            },
+            "truncated": True,
+            "truncation_note": f"Node output exceeded {max_bytes} byte limit ({len(raw)} bytes) and was truncated.",
+        }
+        out[nid] = slim
+    return out
+
+
 class Store:
-    def __init__(self, db_path: Path = DEFAULT_DB) -> None:
+    def __init__(self, db_path: Path = DEFAULT_DB, max_node_bytes: int = DEFAULT_MAX_NODE_BYTES) -> None:
         self.db_path = Path(db_path)
+        self.max_node_bytes = max(512, int(max_node_bytes))
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.key_path = self.db_path.parent / ".vault.key"
         self._fernet = self._load_or_create_fernet()
@@ -141,6 +229,9 @@ class Store:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(workflows)").fetchall()}
             if "settings_json" not in cols:
                 conn.execute("ALTER TABLE workflows ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}'")
+            ecols = {r["name"] for r in conn.execute("PRAGMA table_info(executions)").fetchall()}
+            if "trigger_payload_json" not in ecols:
+                conn.execute("ALTER TABLE executions ADD COLUMN trigger_payload_json TEXT")
 
     def _load_or_create_fernet(self) -> Fernet:
         if self.key_path.exists():
@@ -206,8 +297,62 @@ class Store:
                     wf["updated_at"],
                 ),
             )
+            # E8: Record workflow version if snapshot changed or first version
+            snap = canonical_workflow_json(wf)
+            last_v = conn.execute(
+                "SELECT version_num, snapshot_json FROM workflow_versions WHERE workflow_id = ? ORDER BY version_num DESC LIMIT 1",
+                (wf["id"],),
+            ).fetchone()
+            if last_v is None or last_v["snapshot_json"] != snap:
+                prev_dict = json.loads(last_v["snapshot_json"]) if last_v else None
+                next_ver = (int(last_v["version_num"]) + 1) if last_v else 1
+                summary = str(data.get("_version_summary") or _diff_summary(prev_dict, canonical_workflow_dict(wf)))
+                try:
+                    author = getpass.getuser()
+                except Exception:
+                    author = "local"
+                conn.execute(
+                    """
+                    INSERT INTO workflow_versions (id, workflow_id, version_num, author, summary, snapshot_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (f"ver_{uuid.uuid4().hex[:10]}", wf["id"], next_ver, author, summary, snap, now),
+                )
             conn.commit()
         return wf
+
+    def list_workflow_versions(self, wf_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, workflow_id, version_num, author, summary, created_at FROM workflow_versions WHERE workflow_id = ? ORDER BY version_num DESC LIMIT ?",
+                (wf_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_workflow_version(self, wf_id: str, version_num: int) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM workflow_versions WHERE workflow_id = ? AND version_num = ?",
+                (wf_id, int(version_num)),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": row["id"],
+                "workflow_id": row["workflow_id"],
+                "version_num": row["version_num"],
+                "author": row["author"],
+                "summary": row["summary"],
+                "snapshot": json.loads(row["snapshot_json"]),
+                "created_at": row["created_at"],
+            }
+
+    def rollback_workflow(self, wf_id: str, version_num: int) -> dict[str, Any] | None:
+        ver = self.get_workflow_version(wf_id, version_num)
+        if not ver:
+            return None
+        restored = {**ver["snapshot"], "id": wf_id, "_version_summary": f"Rollback to v{version_num}"}
+        return self.save_workflow(restored)
 
     def delete_workflow(self, wf_id: str) -> bool:
         with self._conn() as conn:
@@ -235,16 +380,24 @@ class Store:
     def save_execution(self, rec: dict[str, Any]) -> dict[str, Any]:
         ex_id = str(rec.get("id") or f"ex_{uuid.uuid4().hex[:10]}")
         secret_vals = list(self.get_secrets_map().values())
-        clean_results = redact_secrets(rec.get("node_results") or {}, secret_vals)
+        clean_results = _truncate_node_results(
+            redact_secrets(rec.get("node_results") or {}, secret_vals),
+            max_bytes=self.max_node_bytes,
+        )
         clean_err = redact_secrets(rec.get("error"), secret_vals)
-        out = {**rec, "id": ex_id, "node_results": clean_results, "error": clean_err}
+        trig_payload = redact_secrets(rec.get("trigger_payload"), secret_vals) if "trigger_payload" in rec else None
+        if trig_payload is None:
+            existing_ex = self.get_execution(ex_id)
+            if existing_ex and existing_ex.get("trigger_payload") is not None:
+                trig_payload = existing_ex["trigger_payload"]
+        out = {**rec, "id": ex_id, "node_results": clean_results, "error": clean_err, "trigger_payload": trig_payload}
         with self._conn() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO executions
                     (id, workflow_id, workflow_name, trigger_type, status, error,
-                     started_at, finished_at, duration_ms, node_results_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     started_at, finished_at, duration_ms, node_results_json, trigger_payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     out["id"],
@@ -257,6 +410,7 @@ class Store:
                     out["finished_at"],
                     out["duration_ms"],
                     json.dumps(out["node_results"]),
+                    json.dumps(trig_payload) if trig_payload is not None else None,
                 ),
             )
             conn.commit()
@@ -527,18 +681,36 @@ class Store:
             "resumed_at": row["resumed_at"],
         }
 
-    def list_executions(self, workflow_id: str | None = None, limit: int = 40) -> list[dict[str, Any]]:
+    def list_executions(
+        self,
+        workflow_id: str | None = None,
+        limit: int = 40,
+        *,
+        status: str | None = None,
+        trigger_type: str | None = None,
+        since: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if workflow_id:
+            clauses.append("workflow_id = ?")
+            params.append(workflow_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if trigger_type:
+            clauses.append("trigger_type = ?")
+            params.append(trigger_type)
+        if since:
+            clauses.append("started_at >= ?")
+            params.append(since)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
         with self._conn() as conn:
-            if workflow_id:
-                rows = conn.execute(
-                    "SELECT * FROM executions WHERE workflow_id = ? ORDER BY started_at DESC LIMIT ?",
-                    (workflow_id, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM executions ORDER BY started_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM executions {where} ORDER BY started_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
             return [self._row_to_execution(r) for r in rows]
 
     def get_execution(self, ex_id: str) -> dict[str, Any] | None:
@@ -546,35 +718,36 @@ class Store:
             row = conn.execute("SELECT * FROM executions WHERE id = ?", (ex_id,)).fetchone()
             return self._row_to_execution(row) if row else None
 
-    def prune_executions(self, keep: int = 100) -> int:
-        keep = max(0, int(keep))
+    def prune_executions(self, keep: int | None = 100, older_than_days: int | None = None) -> int:
+        stale_ids: list[str] = []
+        removed = 0
         with self._conn() as conn:
-            stale_rows = conn.execute(
-                """
-                SELECT id FROM executions
-                WHERE id NOT IN (
-                    SELECT id FROM executions ORDER BY started_at DESC LIMIT ?
+            if older_than_days is not None:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=max(0, int(older_than_days)))).isoformat(timespec="seconds")
+                rows = conn.execute("SELECT id FROM executions WHERE started_at < ?", (cutoff,)).fetchall()
+                stale_ids.extend(r["id"] for r in rows)
+                cur = conn.execute("DELETE FROM executions WHERE started_at < ?", (cutoff,))
+                removed += cur.rowcount
+            if keep is not None:
+                k = max(0, int(keep))
+                rows = conn.execute(
+                    "SELECT id FROM executions WHERE id NOT IN (SELECT id FROM executions ORDER BY started_at DESC LIMIT ?)",
+                    (k,),
+                ).fetchall()
+                stale_ids.extend(r["id"] for r in rows)
+                cur = conn.execute(
+                    "DELETE FROM executions WHERE id NOT IN (SELECT id FROM executions ORDER BY started_at DESC LIMIT ?)",
+                    (k,),
                 )
-                """,
-                (keep,),
-            ).fetchall()
-            stale_ids = [r["id"] for r in stale_rows]
-            cur = conn.execute(
-                """
-                DELETE FROM executions
-                WHERE id NOT IN (
-                    SELECT id FROM executions ORDER BY started_at DESC LIMIT ?
-                )
-                """,
-                (keep,),
-            )
-            removed = cur.rowcount
+                removed += cur.rowcount
         if stale_ids:
-            cleanup_execution_binaries(stale_ids)
+            cleanup_execution_binaries(list(set(stale_ids)))
         return removed
 
     @staticmethod
     def _row_to_execution(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        tp_raw = row["trigger_payload_json"] if "trigger_payload_json" in keys else None
         return {
             "id": row["id"],
             "workflow_id": row["workflow_id"],
@@ -586,6 +759,7 @@ class Store:
             "finished_at": row["finished_at"],
             "duration_ms": row["duration_ms"],
             "node_results": json.loads(row["node_results_json"]),
+            "trigger_payload": json.loads(tp_raw) if tp_raw else None,
         }
 
     # --- Secrets Vault (Fernet symmetric encryption) ---

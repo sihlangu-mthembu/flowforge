@@ -38,6 +38,12 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   - One provider dropdown across **Ollama (free local)**, **Gemini**, **Anthropic**, **OpenAI**, **Azure OpenAI**, and **OpenAI-compatible** gateways, recording tokens, USD cost, and latency per call into SQLite (`impact_log`) and the **Impact** dashboard modal (`GET /api/impact`).
 - **Checked Structured Extraction (A2 — Beyond n8n):**
   - `Structured Extract (Checked)` extracts schema fields + verbatim supporting quotes from text or binary PDF/DOCX files, deterministically verifies quote grounding, normalizes currencies (`"R1,250,000.00"` = `1250000`), checks declared arithmetic rules (`subtotal + vat == total`), retries the model once with exact validation feedback on failure, and routes clean items to **`auto`** and flagged items to **`review`**.
+- **Workflow Version History & Git Sync (E8):**
+  - Every save automatically records a version (`author`, timestamp, diff summary, canonical snapshot) viewable via **📜 Version History** with 1-click **Rollback**.
+  - `cli.py export-all ./workflows` writes byte-identical sorted-key JSON files for clean git diffs; `cli.py import-all ./workflows` restores them.
+- **Workable Run History & Studio Ergonomics (E9 + Phase 5):**
+  - Filter execution history by workflow, status, trigger type, and date; **↻ Replay** any past run with its original trigger payload; automatic 1 MB per-node stored data cap with truncation note; retention pruning by `keep` or `older_than_days`.
+  - Inspector output viewer toggles between **JSON**, **Table**, and clickable **Schema** views; canvas includes **Undo/Redo** (`Ctrl+Z`/`Ctrl+Y`), **Copy/Paste/Duplicate** (`Ctrl+C`/`Ctrl+V`/`Ctrl+D`), draggable **Sticky Notes** (`+ Note`), **Quick Node Palette** (`Ctrl+K`), and **item counts on edges**.
 - **29 Nodes (27 Built-ins + 2 Drop-in Plugins):**
   - *Triggers (3):* Manual Trigger, Live HTTP Webhook (POST-only default, multipart file upload, HMAC/Bearer/Secret auth), Schedule Trigger (5-field Cron or interval)
   - *Actions (10):* HTTP Request (JSON & binary download/upload), AI / LLM (6 providers + cost telemetry), AI Agent (Tools), **Structured Extract (Checked)**, Respond to Webhook, Notify (Slack/Discord), SQLite Query, Python Code (subprocess), Read / Write File (JSON/text/binary), Run Tool (Allowlist)
@@ -74,6 +80,8 @@ Open **`http://localhost:8600`** and click **▶ Run** (or `Ctrl+Enter`).
 & ".\.venv\Scripts\python.exe" cli.py list
 & ".\.venv\Scripts\python.exe" cli.py run wf_resilient_parallel
 & ".\.venv\Scripts\python.exe" cli.py export wf_fx_monitor -o fx.json
+& ".\.venv\Scripts\python.exe" cli.py export-all ./workflows
+& ".\.venv\Scripts\python.exe" cli.py import-all ./workflows
 & ".\.venv\Scripts\python.exe" cli.py import my_n8n_export.json
 
 # Or launch locally via Docker (bound to 127.0.0.1:8600 only)
@@ -90,7 +98,7 @@ docker compose up -d
 
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
-- **Not yet implemented (next roadmap milestones):** Workflow version history & git export-all (`E8`), Run history filters & replay (`E9`), Editor undo/redo, copy/paste & sticky notes (Phase 5), Data transform pack (`B2`) & Email/Graph integrations (`B3–B4`), MCP client/server (`A4`), RAG/Guardrails (`A5–A6`), and Phase 6 (Simulate mode, hash-chained audit trail, linter, Export to Python).
+- **Not yet implemented (next roadmap milestones):** Data transform pack (`B2`), Email/Microsoft Graph/Google/DB integrations (`B3–B4`), OpenAPI node generator (`B1`), MCP client/server (`A4`), RAG/Guardrails (`A5–A6`), and Phase 6 (Typed contracts, Simulate mode, hash-chained audit trail, linter, Export to Python).
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

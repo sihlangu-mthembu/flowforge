@@ -12,7 +12,7 @@ from typing import Any
 from flowforge.engine import run_workflow
 from flowforge.importer import import_n8n_workflow
 from flowforge.seed import seed_if_empty
-from flowforge.storage import DEFAULT_DB, Store
+from flowforge.storage import DEFAULT_DB, Store, canonical_workflow_json
 
 
 def _load_store(db: str | None) -> Store:
@@ -68,12 +68,43 @@ def cmd_export(args: argparse.Namespace) -> int:
     if not wf:
         print(f"Error: workflow '{args.workflow_id}' not found.", file=sys.stderr)
         return 2
-    text = json.dumps(wf, indent=2)
+    text = canonical_workflow_json(wf)
     if args.output:
-        Path(args.output).write_text(text, encoding="utf-8")
+        Path(args.output).write_text(text, encoding="utf-8", newline="\n")
         print(f"Exported {wf['id']} -> {args.output}")
     else:
-        print(text)
+        print(text, end="")
+    return 0
+
+
+def cmd_export_all(args: argparse.Namespace) -> int:
+    """E8: Export every workflow as canonical sorted-key JSON for clean git diffs."""
+    store = _load_store(args.db)
+    out_dir = Path(args.directory)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wfs = sorted(store.list_workflows(), key=lambda w: w["id"])
+    for wf in wfs:
+        target = out_dir / f"{wf['id']}.json"
+        target.write_text(canonical_workflow_json(wf), encoding="utf-8", newline="\n")
+    print(f"Exported {len(wfs)} workflows -> {out_dir}")
+    return 0
+
+
+def cmd_import_all(args: argparse.Namespace) -> int:
+    """E8: Import all canonical workflow JSON files from a directory back into SQLite."""
+    store = Store(Path(args.db) if args.db else DEFAULT_DB)
+    in_dir = Path(args.directory)
+    if not in_dir.exists() or not in_dir.is_dir():
+        print(f"Error: directory not found: {in_dir}", file=sys.stderr)
+        return 2
+    count = 0
+    for jf in sorted(in_dir.glob("*.json")):
+        raw = json.loads(jf.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and "nodes" in raw:
+            raw.setdefault("id", jf.stem)
+            store.save_workflow(raw)
+            count += 1
+    print(f"Imported {count} workflows from {in_dir}")
     return 0
 
 
@@ -99,10 +130,18 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--payload", default=None, help="Optional JSON trigger payload")
     p_run.set_defaults(func=cmd_run)
 
-    p_exp = sub.add_parser("export", help="Export a workflow as JSON")
+    p_exp = sub.add_parser("export", help="Export a workflow as canonical JSON")
     p_exp.add_argument("workflow_id", help="Workflow ID to export")
     p_exp.add_argument("-o", "--output", default=None, help="Output file path")
     p_exp.set_defaults(func=cmd_export)
+
+    p_exp_all = sub.add_parser("export-all", help="Export all workflows into a git-friendly directory")
+    p_exp_all.add_argument("directory", help="Target directory (e.g. ./workflows)")
+    p_exp_all.set_defaults(func=cmd_export_all)
+
+    p_imp_all = sub.add_parser("import-all", help="Import all canonical workflow JSON files from a directory")
+    p_imp_all.add_argument("directory", help="Source directory (e.g. ./workflows)")
+    p_imp_all.set_defaults(func=cmd_import_all)
 
     p_imp = sub.add_parser("import", help="Import an n8n workflow JSON into SQLite")
     p_imp.add_argument("file", help="Path to n8n .json file")

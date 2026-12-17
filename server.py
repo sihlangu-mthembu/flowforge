@@ -339,6 +339,21 @@ def delete_workflow(wf_id: str):
     return {"deleted": wf_id}
 
 
+@app.get("/api/workflows/{wf_id}/versions")
+def list_workflow_versions_endpoint(wf_id: str, limit: int = 50):
+    if not store.get_workflow(wf_id):
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    return {"versions": store.list_workflow_versions(wf_id, limit=limit)}
+
+
+@app.post("/api/workflows/{wf_id}/rollback/{version_num}")
+def rollback_workflow_endpoint(wf_id: str, version_num: int):
+    restored = store.rollback_workflow(wf_id, version_num)
+    if not restored:
+        raise HTTPException(status_code=404, detail=f"Version v{version_num} not found for workflow {wf_id}")
+    return restored
+
+
 @app.post("/api/workflows/{wf_id}/run")
 async def run_workflow_endpoint(wf_id: str, request: Request):
     wf = store.get_workflow(wf_id)
@@ -508,14 +523,53 @@ async def import_n8n(request: Request):
 
 
 @app.get("/api/executions")
-def list_executions(workflow_id: str | None = None, limit: int = 40):
-    return {"executions": store.list_executions(workflow_id=workflow_id, limit=limit)}
+def list_executions(
+    workflow_id: str | None = None,
+    status: str | None = None,
+    trigger_type: str | None = None,
+    since: str | None = None,
+    limit: int = 40,
+):
+    return {
+        "executions": store.list_executions(
+            workflow_id=workflow_id or None,
+            status=status or None,
+            trigger_type=trigger_type or None,
+            since=since or None,
+            limit=limit,
+        )
+    }
 
 
 @app.delete("/api/executions/prune")
-def prune_executions_endpoint(keep: int = 100):
-    removed = store.prune_executions(keep=keep)
-    return {"pruned": removed, "kept": max(0, keep)}
+def prune_executions_endpoint(keep: int | None = 100, older_than_days: int | None = None):
+    eff_keep = None if (older_than_days is not None and keep == 100) else keep
+    removed = store.prune_executions(keep=eff_keep, older_than_days=older_than_days)
+    return {"pruned": removed, "kept": eff_keep, "older_than_days": older_than_days}
+
+
+@app.post("/api/executions/{ex_id}/replay")
+async def replay_execution_endpoint(ex_id: str):
+    """E9: Replay a past execution using its original trigger payload."""
+    prior_ex = store.get_execution(ex_id)
+    if not prior_ex:
+        raise HTTPException(status_code=404, detail="Execution not found")
+    wf = store.get_workflow(prior_ex["workflow_id"])
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    run_timeout = (wf.get("settings") or {}).get("run_timeout_s")
+    rec = await run_workflow(
+        wf,
+        store.get_secrets_map(),
+        trigger_type="replay",
+        trigger_payload=prior_ex.get("trigger_payload"),
+        store=store,
+        run_timeout_s=float(run_timeout) if run_timeout else None,
+    )
+    saved = store.save_execution(rec)
+    if saved["status"] == "error":
+        await maybe_trigger_error_workflow(store, wf, saved)
+    return saved
 
 
 @app.post("/api/executions/{ex_id}/cancel")

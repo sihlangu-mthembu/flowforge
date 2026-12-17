@@ -477,6 +477,7 @@ async def run_workflow(
         "workflow_id": workflow["id"],
         "workflow_name": workflow.get("name", "Untitled"),
         "trigger_type": trigger_type,
+        "trigger_payload": trigger_payload,
         "status": status,
         "error": err_summary,
         "started_at": started_at,

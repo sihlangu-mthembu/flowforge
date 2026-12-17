@@ -311,6 +311,38 @@
     padding: 9px 14px; border-radius: 10px; font-weight: 600; font-size: 12px;
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5); display: none;
   }
+
+  /* Phase 5: Sticky Notes, Edge Badges, Table/Schema views */
+  .sticky-note {
+    position: absolute; width: 210px; min-height: 92px; padding: 8px 10px;
+    border-radius: 10px; background: rgba(245, 158, 11, 0.13);
+    border: 1px solid rgba(245, 158, 11, 0.45); backdrop-filter: blur(4px);
+    box-shadow: 0 8px 20px rgba(0,0,0,0.35); z-index: 1;
+  }
+  .sticky-head {
+    display: flex; justify-content: space-between; align-items: center;
+    cursor: grab; font-size: 10px; font-weight: 700; color: var(--amber-lt);
+    text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 5px;
+  }
+  .sticky-note textarea {
+    width: 100%; min-height: 58px; resize: both; background: transparent;
+    border: none; color: #fef3c7; font-size: 12px; line-height: 1.4; padding: 0;
+  }
+  .out-view-bar { display: flex; gap: 5px; margin-bottom: 8px; }
+  .out-view-btn {
+    padding: 3px 9px; font-size: 11px; font-weight: 600; border-radius: 6px;
+    background: var(--card); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+  }
+  .out-view-btn.active { border-color: var(--amber); color: var(--amber-lt); background: rgba(245,158,11,0.12); }
+  .data-table { width: 100%; border-collapse: collapse; font-size: 11px; font-family: 'JetBrains Mono', monospace; }
+  .data-table th, .data-table td { border: 1px solid var(--border); padding: 4px 6px; text-align: left; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .data-table th { background: rgba(245,158,11,0.1); color: var(--amber-lt); }
+  .schema-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 8px; border-radius: 6px; background: #0a101d; border: 1px solid var(--border);
+    margin-bottom: 5px; cursor: pointer; font-family: 'JetBrains Mono', monospace; font-size: 11px;
+  }
+  .schema-row:hover { border-color: var(--amber); }
 </style>
 </head>
 <body>
@@ -360,6 +392,7 @@
   <!-- Interactive Node Graph Canvas -->
   <div class="stage-wrap" id="stage">
     <div id="canvas-world">
+      <div id="notes-layer"></div>
       <svg id="edges-svg"></svg>
       <div id="nodes-layer"></div>
     </div>
@@ -371,9 +404,13 @@
         <button class="btn" id="zoom-in">+</button>
         <button class="btn" id="zoom-fit" title="Fit graph to screen">Fit</button>
         <button class="btn" id="btn-layout" title="Auto-arrange nodes cleanly">Auto-Layout</button>
+        <button class="btn" id="btn-undo" title="Undo (Ctrl+Z)" style="padding:5px 8px;">↶</button>
+        <button class="btn" id="btn-redo" title="Redo (Ctrl+Y)" style="padding:5px 8px;">↷</button>
+        <button class="btn" id="btn-add-note" title="Add Sticky Note">+ Note</button>
+        <button class="btn" id="btn-quick-k" title="Quick Node Palette (Ctrl+K)">⌘K</button>
       </div>
       <div class="hud-group">
-        <div class="status-pill" id="run-summary">Ready · Ctrl+S save · Ctrl+Enter run · Del remove node</div>
+        <div class="status-pill" id="run-summary">Ready · Ctrl+K nodes · Ctrl+Z undo · Ctrl+C/V/D copy · Ctrl+Enter run</div>
       </div>
       <div class="hud-group" id="webhook-hud" style="display:none;">
         <span style="font-size:11px;color:var(--muted);">Webhook:</span>
@@ -426,10 +463,38 @@
           <input id="wfs-mins-saved" type="number" min="0" max="600" value="0" />
         </div>
       </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
-        <button class="btn" onclick="closeModal('modal-wf-settings')">Cancel</button>
-        <button class="btn btn-primary" id="btn-save-wf-settings">Save Settings</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+        <button class="btn" id="btn-open-versions">📜 Version History</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" onclick="closeModal('modal-wf-settings')">Cancel</button>
+          <button class="btn btn-primary" id="btn-save-wf-settings">Save Settings</button>
+        </div>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- Workflow Version History Modal (E8) -->
+<div class="modal-bg" id="modal-versions">
+  <div class="modal" style="width:580px;">
+    <div class="modal-head">
+      <span>Workflow Version History (Rollback)</span>
+      <button class="btn" onclick="closeModal('modal-versions')">✕</button>
+    </div>
+    <div class="modal-body" id="versions-list"></div>
+  </div>
+</div>
+
+<!-- Quick Node Palette Modal (Ctrl+K) -->
+<div class="modal-bg" id="modal-quick-k">
+  <div class="modal" style="width:460px;">
+    <div class="modal-head">
+      <span>Quick Add Node (Ctrl+K)</span>
+      <button class="btn" onclick="closeModal('modal-quick-k')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input id="quick-k-input" type="text" placeholder="Type a node name (e.g. Extract, Approval, Tool)…" style="width:100%;margin-bottom:10px;" />
+      <div id="quick-k-list" style="max-height:320px;overflow-y:auto;"></div>
     </div>
   </div>
 </div>
@@ -447,15 +512,38 @@
 
 <!-- Executions History Modal -->
 <div class="modal-bg" id="modal-history">
-  <div class="modal">
+  <div class="modal" style="width:660px;">
     <div class="modal-head">
       <span>Execution History (SQLite)</span>
       <div style="display:flex;gap:6px;">
+        <button class="btn" id="btn-history-versions" style="font-size:11px;padding:4px 8px;">📜 Versions</button>
         <button class="btn" id="btn-prune-execs" style="font-size:11px;padding:4px 8px;">Prune (keep 50)</button>
         <button class="btn" onclick="closeModal('modal-history')">✕</button>
       </div>
     </div>
-    <div class="modal-body" id="history-list"></div>
+    <div class="modal-body">
+      <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+        <select id="hist-filter-status" style="flex:1;">
+          <option value="">All Statuses</option>
+          <option value="success">Success</option>
+          <option value="error">Error</option>
+          <option value="waiting">Waiting</option>
+          <option value="cancelled">Cancelled</option>
+          <option value="interrupted">Interrupted</option>
+        </select>
+        <select id="hist-filter-trigger" style="flex:1;">
+          <option value="">All Triggers</option>
+          <option value="manual">Manual</option>
+          <option value="webhook">Webhook</option>
+          <option value="schedule">Schedule</option>
+          <option value="retry">Retry</option>
+          <option value="replay">Replay</option>
+          <option value="error_workflow">Error Workflow</option>
+        </select>
+        <button class="btn" id="btn-hist-refresh">Filter</button>
+      </div>
+      <div id="history-list"></div>
+    </div>
   </div>
 </div>
 
@@ -558,7 +646,42 @@ const state = {
   connecting: null,
   lastFocusedField: null,
   runningExecutionId: null,
+  outputView: 'json',
+  undoStack: [],
+  redoStack: [],
+  clipboardNode: null,
+  draggingNote: null,
 };
+
+function pushUndo() {
+  if (!state.current) return;
+  const snap = JSON.stringify({
+    nodes: state.current.nodes,
+    edges: state.current.edges,
+    notes: state.current.settings?.notes || [],
+  });
+  if (state.undoStack[state.undoStack.length - 1] === snap) return;
+  state.undoStack.push(snap);
+  if (state.undoStack.length > 40) state.undoStack.shift();
+  state.redoStack = [];
+}
+
+function applyUndoRedo(fromStack, toStack, label) {
+  if (!state.current || !fromStack.length) return toast(`Nothing to ${label}`);
+  const cur = JSON.stringify({
+    nodes: state.current.nodes,
+    edges: state.current.edges,
+    notes: state.current.settings?.notes || [],
+  });
+  toStack.push(cur);
+  const prev = JSON.parse(fromStack.pop());
+  state.current.nodes = prev.nodes;
+  state.current.edges = prev.edges;
+  state.current.settings = { ...(state.current.settings || {}), notes: prev.notes || [] };
+  renderGraph();
+  renderInspector();
+  toast(label);
+}
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -618,6 +741,7 @@ function renderPalette(filter = '') {
 
 function addNodeToCanvas(spec) {
   if (!state.current) return;
+  pushUndo();
   const id = 'n_' + Math.random().toString(36).slice(2, 8);
   const cfg = {};
   for (const f of (spec.fields || [])) cfg[f.name] = f.default;
@@ -673,11 +797,42 @@ function renderEdges() {
     p.title = 'Click to disconnect';
     p.onclick = (ev) => {
       ev.stopPropagation();
+      pushUndo();
       state.current.edges = state.current.edges.filter(x => x.id !== e.id);
       renderEdges();
       toast('Connection removed');
     };
     svg.appendChild(p);
+
+    // Phase 5: Show item counts on edges after a run
+    const srcItems = state.lastExec?.node_results?.[e.source]?.outputs?.[e.sourceHandle || 'main'];
+    if (Array.isArray(srcItems) && srcItems.length > 0) {
+      const mx = Math.round((a.x + b.x) / 2);
+      const my = Math.round((a.y + b.y) / 2);
+      const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      const lbl = `${srcItems.length} ${srcItems.length === 1 ? 'item' : 'items'}`;
+      const w = Math.max(42, lbl.length * 6.5 + 10);
+      const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      rect.setAttribute('x', mx - w / 2);
+      rect.setAttribute('y', my - 10);
+      rect.setAttribute('width', w);
+      rect.setAttribute('height', 18);
+      rect.setAttribute('rx', 9);
+      rect.setAttribute('fill', '#0e1525');
+      rect.setAttribute('stroke', 'rgba(245, 158, 11, 0.55)');
+      rect.setAttribute('stroke-width', '1');
+      const txt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      txt.setAttribute('x', mx);
+      txt.setAttribute('y', my + 2.5);
+      txt.setAttribute('text-anchor', 'middle');
+      txt.setAttribute('fill', '#fde68a');
+      txt.setAttribute('font-size', '9.5');
+      txt.setAttribute('font-family', 'JetBrains Mono, monospace');
+      txt.textContent = lbl;
+      g.appendChild(rect);
+      g.appendChild(txt);
+      svg.appendChild(g);
+    }
   }
   if (state.connecting) {
     const a = getPortCoords(state.connecting.source, 'out', state.connecting.handle);
@@ -688,7 +843,38 @@ function renderEdges() {
   }
 }
 
+function renderNotes() {
+  const layer = document.getElementById('notes-layer');
+  if (!layer) return;
+  layer.innerHTML = '';
+  const notes = state.current?.settings?.notes || [];
+  for (const note of notes) {
+    const el = document.createElement('div');
+    el.className = 'sticky-note';
+    el.style.left = (note.x || 120) + 'px';
+    el.style.top = (note.y || 60) + 'px';
+    el.innerHTML = `
+      <div class="sticky-head"><span>📌 Note</span><span class="note-del" style="cursor:pointer;">✕</span></div>
+      <textarea placeholder="Document this section…">${escapeHtml(note.text || '')}</textarea>`;
+    el.querySelector('.sticky-head').onmousedown = (ev) => {
+      if (ev.target.classList.contains('note-del')) return;
+      ev.stopPropagation();
+      pushUndo();
+      state.draggingNote = { note, el, startX: ev.clientX, startY: ev.clientY, origX: note.x || 120, origY: note.y || 60 };
+    };
+    el.querySelector('.note-del').onclick = () => {
+      pushUndo();
+      state.current.settings.notes = (state.current.settings.notes || []).filter(x => x.id !== note.id);
+      renderNotes();
+    };
+    el.querySelector('textarea').oninput = (ev) => { note.text = ev.target.value; };
+    el.onmousedown = (ev) => ev.stopPropagation();
+    layer.appendChild(el);
+  }
+}
+
 function renderGraph() {
+  renderNotes();
   const layer = document.getElementById('nodes-layer');
   layer.innerHTML = '';
   if (!state.current) return;
@@ -756,6 +942,7 @@ function renderGraph() {
             e.target === n.id
           );
           if (!dup) {
+            pushUndo();
             state.current.edges.push({
               id: 'e_' + Math.random().toString(36).slice(2, 8),
               source: state.connecting.source,
@@ -955,9 +1142,38 @@ function renderInspector() {
           </div>
         </div>` : ''}
       ${res?.error ? `<div class="json-box" style="border-color:var(--red);color:#fca5a5;margin-bottom:10px;">${escapeHtml(res.error)}</div>` : ''}
-      <div style="font-size:11px;font-weight:700;color:var(--amber);text-transform:uppercase;letter-spacing:0.08em;margin-bottom:6px;">${isPinned ? 'Pinned Output Data' : 'Output Items (by port)'}</div>
-      <div class="json-box">${escapeHtml(JSON.stringify(displayOutputs, null, 2))}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <div style="font-size:11px;font-weight:700;color:var(--amber);text-transform:uppercase;letter-spacing:0.08em;">${isPinned ? 'Pinned Output Data' : 'Output Items'}</div>
+        <div class="out-view-bar" style="margin:0;">
+          <button class="out-view-btn ${state.outputView === 'json' ? 'active' : ''}" data-ov="json">JSON</button>
+          <button class="out-view-btn ${state.outputView === 'table' ? 'active' : ''}" data-ov="table">Table</button>
+          <button class="out-view-btn ${state.outputView === 'schema' ? 'active' : ''}" data-ov="schema">Schema</button>
+        </div>
+      </div>
+      <div id="out-view-content"></div>
     `;
+    const flatItems = Object.values(displayOutputs || {}).flat().filter(x => x && typeof x === 'object');
+    const ovBox = document.getElementById('out-view-content');
+    if (state.outputView === 'table' && flatItems.length) {
+      const cols = [...new Set(flatItems.flatMap(it => Object.keys(it)))].slice(0, 10);
+      ovBox.innerHTML = `<div style="overflow-x:auto;border-radius:8px;border:1px solid var(--border);"><table class="data-table"><thead><tr>${cols.map(c => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead><tbody>${flatItems.slice(0, 30).map(it => `<tr>${cols.map(c => `<td title="${escapeHtml(typeof it[c] === 'object' ? JSON.stringify(it[c]) : it[c])}">${escapeHtml(typeof it[c] === 'object' ? JSON.stringify(it[c]) : it[c])}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+    } else if (state.outputView === 'schema' && flatItems.length) {
+      const sample = flatItems[0];
+      const rows = Object.entries(sample).map(([k, v]) => {
+        const t = Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v;
+        const preview = typeof v === 'object' ? JSON.stringify(v).slice(0, 42) : String(v).slice(0, 42);
+        return `<div class="schema-row" data-field="${escapeHtml(k)}" title="Click to copy {{ $json.${escapeHtml(k)} }}"><span><strong style="color:#fde68a;">${escapeHtml(k)}</strong> <span style="color:var(--dim);">(${t})</span></span><span style="color:var(--muted);overflow:hidden;text-overflow:ellipsis;max-width:130px;white-space:nowrap;">${escapeHtml(preview)}</span></div>`;
+      }).join('');
+      ovBox.innerHTML = rows || `<div class="json-box">{}</div>`;
+      ovBox.querySelectorAll('.schema-row').forEach(r => {
+        r.onclick = () => insertExpression(`{{ $json.${r.dataset.field} }}`);
+      });
+    } else {
+      ovBox.innerHTML = `<div class="json-box">${escapeHtml(JSON.stringify(displayOutputs, null, 2))}</div>`;
+    }
+    body.querySelectorAll('.out-view-btn').forEach(b => {
+      b.onclick = () => { state.outputView = b.dataset.ov; renderInspector(); };
+    });
     const pinBtn = document.getElementById('btn-pin-toggle');
     if (pinBtn) {
       pinBtn.onclick = () => {
@@ -1220,6 +1436,8 @@ function selectWorkflow(wf) {
   state.current = JSON.parse(JSON.stringify(wf));
   state.selectedNodeId = state.current.nodes[0]?.id || null;
   state.lastExec = null;
+  state.undoStack = [];
+  state.redoStack = [];
   document.getElementById('wf-select').value = wf.id;
   document.getElementById('wf-name').value = wf.name;
   document.getElementById('wf-active').checked = !!wf.active;
@@ -1368,7 +1586,13 @@ stage.onmousedown = (ev) => {
   state.panning = { startX: ev.clientX, startY: ev.clientY, origX: state.pan.x, origY: state.pan.y };
 };
 window.onmousemove = (ev) => {
-  if (state.draggingNode) {
+  if (state.draggingNote) {
+    const d = state.draggingNote;
+    d.note.x = Math.round(d.origX + (ev.clientX - d.startX) / state.zoom);
+    d.note.y = Math.round(d.origY + (ev.clientY - d.startY) / state.zoom);
+    d.el.style.left = d.note.x + 'px';
+    d.el.style.top = d.note.y + 'px';
+  } else if (state.draggingNode) {
     const d = state.draggingNode;
     d.node.x = Math.round(d.origX + (ev.clientX - d.startX) / state.zoom);
     d.node.y = Math.round(d.origY + (ev.clientY - d.startY) / state.zoom);
@@ -1390,6 +1614,7 @@ window.onmousemove = (ev) => {
 };
 window.onmouseup = () => {
   state.draggingNode = null;
+  state.draggingNote = null;
   state.panning = null;
   if (state.connecting) { state.connecting = null; renderEdges(); }
 };
@@ -1472,6 +1697,7 @@ document.getElementById('btn-new').onclick = async () => {
 };
 document.getElementById('btn-del-node').onclick = () => {
   if (!state.current || !state.selectedNodeId) return;
+  pushUndo();
   const id = state.selectedNodeId;
   state.current.nodes = state.current.nodes.filter(n => n.id !== id);
   state.current.edges = state.current.edges.filter(e => e.source !== id && e.target !== id);
@@ -1479,6 +1705,92 @@ document.getElementById('btn-del-node').onclick = () => {
   renderGraph();
   renderInspector();
 };
+document.getElementById('btn-undo').onclick = () => applyUndoRedo(state.undoStack, state.redoStack, 'Undo');
+document.getElementById('btn-redo').onclick = () => applyUndoRedo(state.redoStack, state.undoStack, 'Redo');
+document.getElementById('btn-add-note').onclick = () => {
+  if (!state.current) return;
+  pushUndo();
+  state.current.settings = state.current.settings || {};
+  state.current.settings.notes = state.current.settings.notes || [];
+  state.current.settings.notes.push({
+    id: 'note_' + Math.random().toString(36).slice(2, 7),
+    x: Math.round((260 - state.pan.x) / state.zoom),
+    y: Math.round((90 - state.pan.y) / state.zoom),
+    text: 'Workflow note…',
+  });
+  renderNotes();
+  toast('Added sticky note');
+};
+
+function renderQuickK(q = '') {
+  const list = document.getElementById('quick-k-list');
+  const query = q.trim().toLowerCase();
+  const matches = state.catalog.filter(n => !query || n.label.toLowerCase().includes(query) || n.description.toLowerCase().includes(query) || n.type.toLowerCase().includes(query));
+  list.innerHTML = '';
+  for (const spec of matches.slice(0, 14)) {
+    const row = document.createElement('div');
+    row.className = 'palette-item';
+    row.innerHTML = `
+      <div class="p-icon" style="background:${spec.color}">${spec.icon}</div>
+      <div style="min-width:0;flex:1;">
+        <div class="p-name">${escapeHtml(spec.label)} <span style="font-size:10px;color:var(--dim);">· ${escapeHtml(spec.category)}</span></div>
+        <div class="p-desc" style="max-width:none;">${escapeHtml(spec.description)}</div>
+      </div>`;
+    row.onclick = () => { closeModal('modal-quick-k'); addNodeToCanvas(spec); };
+    list.appendChild(row);
+  }
+}
+function openQuickK() {
+  openModal('modal-quick-k');
+  const inp = document.getElementById('quick-k-input');
+  inp.value = '';
+  renderQuickK('');
+  setTimeout(() => inp.focus(), 30);
+}
+document.getElementById('btn-quick-k').onclick = openQuickK;
+document.getElementById('quick-k-input').oninput = (e) => renderQuickK(e.target.value);
+document.getElementById('quick-k-input').onkeydown = (e) => {
+  if (e.key === 'Enter') {
+    const first = document.querySelector('#quick-k-list .palette-item');
+    if (first) first.click();
+  } else if (e.key === 'Escape') {
+    closeModal('modal-quick-k');
+  }
+};
+
+async function openVersionsModal() {
+  if (!state.current) return;
+  closeModal('modal-wf-settings');
+  closeModal('modal-history');
+  openModal('modal-versions');
+  const data = await api(`/api/workflows/${state.current.id}/versions`);
+  const list = document.getElementById('versions-list');
+  if (!data.versions.length) {
+    list.innerHTML = `<div class="empty-state">No saved versions yet.</div>`;
+    return;
+  }
+  list.innerHTML = '';
+  for (const v of data.versions) {
+    const row = document.createElement('div');
+    row.className = 'exec-row';
+    row.style.cursor = 'default';
+    row.innerHTML = `
+      <div>
+        <strong>v${v.version_num}</strong> · <span style="color:var(--amber-lt);">${escapeHtml(v.summary)}</span>
+        <div style="font-size:11px;color:var(--muted);">${v.created_at} · by ${escapeHtml(v.author)}</div>
+      </div>
+      <button class="btn" style="padding:4px 9px;font-size:11px;">Rollback</button>`;
+    row.querySelector('button').onclick = async () => {
+      const restored = await api(`/api/workflows/${state.current.id}/rollback/${v.version_num}`, { method: 'POST' });
+      closeModal('modal-versions');
+      await loadWorkflows(restored.id);
+      toast(`Rolled back to v${v.version_num}`);
+    };
+    list.appendChild(row);
+  }
+}
+document.getElementById('btn-open-versions').onclick = openVersionsModal;
+document.getElementById('btn-history-versions').onclick = openVersionsModal;
 document.querySelectorAll('.insp-tab').forEach(tab => {
   tab.onclick = () => {
     state.inspTab = tab.dataset.tab;
@@ -1585,16 +1897,62 @@ document.getElementById('btn-send-webhook').onclick = async () => {
   }
 };
 
-// Keyboard shortcuts: Ctrl+S save, Ctrl+Enter run, Delete removes selected node
+// Keyboard shortcuts: Ctrl+S save, Ctrl+Enter run, Ctrl+K palette, Ctrl+Z/Y undo/redo, Ctrl+C/V/D copy/paste/dup, Delete
 window.addEventListener('keydown', (ev) => {
   const tag = (document.activeElement?.tagName || '').toLowerCase();
   const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+  const k = ev.key.toLowerCase();
+  if ((ev.ctrlKey || ev.metaKey) && k === 's') {
     ev.preventDefault();
     saveCurrent();
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
     ev.preventDefault();
     runCurrent();
+  } else if ((ev.ctrlKey || ev.metaKey) && k === 'k') {
+    ev.preventDefault();
+    openQuickK();
+  } else if (!typing && (ev.ctrlKey || ev.metaKey) && k === 'z' && !ev.shiftKey) {
+    ev.preventDefault();
+    applyUndoRedo(state.undoStack, state.redoStack, 'Undo');
+  } else if (!typing && (ev.ctrlKey || ev.metaKey) && (k === 'y' || (k === 'z' && ev.shiftKey))) {
+    ev.preventDefault();
+    applyUndoRedo(state.redoStack, state.undoStack, 'Redo');
+  } else if (!typing && (ev.ctrlKey || ev.metaKey) && k === 'c' && state.selectedNodeId) {
+    const n = state.current?.nodes?.find(x => x.id === state.selectedNodeId);
+    if (n) {
+      state.clipboardNode = JSON.parse(JSON.stringify(n));
+      navigator.clipboard?.writeText(JSON.stringify(n, null, 2)).catch(() => {});
+      toast(`Copied "${n.name}"`);
+    }
+  } else if (!typing && (ev.ctrlKey || ev.metaKey) && k === 'v' && state.clipboardNode && state.current) {
+    ev.preventDefault();
+    pushUndo();
+    const clone = JSON.parse(JSON.stringify(state.clipboardNode));
+    clone.id = 'n_' + Math.random().toString(36).slice(2, 8);
+    clone.x = (clone.x || 120) + 45;
+    clone.y = (clone.y || 120) + 45;
+    clone.name = `${clone.name} (copy)`;
+    state.current.nodes.push(clone);
+    state.selectedNodeId = clone.id;
+    renderGraph();
+    renderInspector();
+    toast(`Pasted "${clone.name}"`);
+  } else if (!typing && (ev.ctrlKey || ev.metaKey) && k === 'd' && state.selectedNodeId && state.current) {
+    ev.preventDefault();
+    const orig = state.current.nodes.find(x => x.id === state.selectedNodeId);
+    if (orig) {
+      pushUndo();
+      const clone = JSON.parse(JSON.stringify(orig));
+      clone.id = 'n_' + Math.random().toString(36).slice(2, 8);
+      clone.x = (clone.x || 120) + 45;
+      clone.y = (clone.y || 120) + 45;
+      clone.name = `${clone.name} (copy)`;
+      state.current.nodes.push(clone);
+      state.selectedNodeId = clone.id;
+      renderGraph();
+      renderInspector();
+      toast(`Duplicated "${orig.name}"`);
+    }
   } else if (!typing && (ev.key === 'Delete' || ev.key === 'Backspace') && state.selectedNodeId) {
     ev.preventDefault();
     document.getElementById('btn-del-node').click();
@@ -1624,24 +1982,43 @@ document.getElementById('btn-do-import').onclick = async () => {
   }
 };
 
-document.getElementById('btn-history').onclick = async () => {
-  openModal('modal-history');
-  const data = await api(`/api/executions?workflow_id=${state.current?.id || ''}&limit=25`);
+async function refreshHistory() {
+  const st = document.getElementById('hist-filter-status')?.value || '';
+  const tr = document.getElementById('hist-filter-trigger')?.value || '';
+  const qs = new URLSearchParams({ workflow_id: state.current?.id || '', limit: '30' });
+  if (st) qs.set('status', st);
+  if (tr) qs.set('trigger_type', tr);
+  const data = await api(`/api/executions?${qs.toString()}`);
   const list = document.getElementById('history-list');
   if (!data.executions.length) {
-    list.innerHTML = `<div class="empty-state">No executions recorded yet for this workflow.</div>`;
+    list.innerHTML = `<div class="empty-state">No executions matching filter.</div>`;
     return;
   }
   list.innerHTML = '';
   for (const ex of data.executions) {
     const row = document.createElement('div');
     row.className = 'exec-row';
+    const bCls = ex.status === 'success' ? 'badge-ok' : ex.status === 'waiting' ? 'badge-wait' : 'badge-err';
     row.innerHTML = `
-      <div>
+      <div style="flex:1;min-width:0;">
         <strong>${escapeHtml(ex.workflow_name)}</strong>
         <div style="font-size:11px;color:var(--muted);">${ex.started_at} · trigger: ${ex.trigger_type} · ${ex.duration_ms}ms</div>
       </div>
-      <span class="node-badge ${ex.status === 'success' ? 'badge-ok' : 'badge-err'}">${ex.status.toUpperCase()}</span>`;
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button class="btn btn-replay-row" style="padding:3px 8px;font-size:11px;" title="Replay with original trigger payload">↻ Replay</button>
+        <span class="node-badge ${bCls}" style="margin:0;">${ex.status.toUpperCase()}</span>
+      </div>`;
+    row.querySelector('.btn-replay-row').onclick = async (ev) => {
+      ev.stopPropagation();
+      const replayed = await api(`/api/executions/${ex.id}/replay`, { method: 'POST' });
+      state.lastExec = replayed;
+      state.inspTab = 'output';
+      document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
+      closeModal('modal-history');
+      renderGraph();
+      renderInspector();
+      toast(`Replayed ${ex.id} -> ${replayed.status}`);
+    };
     row.onclick = () => {
       state.lastExec = ex;
       state.inspTab = 'output';
@@ -1653,7 +2030,11 @@ document.getElementById('btn-history').onclick = async () => {
     };
     list.appendChild(row);
   }
-};
+}
+document.getElementById('btn-history').onclick = () => { openModal('modal-history'); refreshHistory(); };
+document.getElementById('btn-hist-refresh').onclick = refreshHistory;
+document.getElementById('hist-filter-status').onchange = refreshHistory;
+document.getElementById('hist-filter-trigger').onchange = refreshHistory;
 
 async function refreshSecrets() {
   const data = await api('/api/secrets');

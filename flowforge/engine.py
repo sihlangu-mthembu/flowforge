@@ -1,4 +1,4 @@
-"""Per-node async DAG execution engine with futures, semaphore concurrency, node settings, SSE, and cancellation."""
+"""Per-node async DAG engine with pause/resume (E5), retry-from-node (E6), futures, semaphore & cancellation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
-from flowforge.nodes import NODE_BY_TYPE, execute_node
+from flowforge.nodes import NODE_BY_TYPE, PauseExecution, execute_node
 
 TRIGGER_TYPES = {"manual_trigger", "webhook_trigger", "schedule_trigger"}
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -44,6 +44,23 @@ def _validate_acyclic(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) 
         raise ValueError("Workflow contains a cycle; DAG execution requires an acyclic graph.")
 
 
+def get_descendants(start_id: str, edges: list[dict[str, Any]]) -> set[str]:
+    """Return all transitive downstream node IDs reachable from start_id."""
+    adj: dict[str, list[str]] = defaultdict(list)
+    for e in edges:
+        src, dst = e.get("source"), e.get("target")
+        if src and dst:
+            adj[src].append(dst)
+    visited: set[str] = set()
+    stack = list(adj.get(start_id, []))
+    while stack:
+        cur = stack.pop()
+        if cur not in visited:
+            visited.add(cur)
+            stack.extend(adj.get(cur, []))
+    return visited
+
+
 def _node_opt(node: dict[str, Any], key: str, default: Any = None) -> Any:
     settings = node.get("settings") or {}
     if key in settings and settings[key] is not None and settings[key] != "":
@@ -67,8 +84,11 @@ async def run_workflow(
     max_node_concurrency: int = DEFAULT_NODE_CONCURRENCY,
     webhook_response_cb: Callable[[dict[str, Any]], None] | None = None,
     run_timeout_s: float | None = None,
+    resume_state: dict[str, Any] | None = None,
+    retry_from_node_id: str | None = None,
+    prior_node_results: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Execute a DAG by scheduling each node on its parents' futures (no wave barrier)."""
+    """Execute a DAG via per-node async futures, supporting E5 pause/resume and E6 retry-from-node."""
     ex_id = str(execution_id or f"ex_{uuid.uuid4().hex[:10]}")
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.perf_counter()
@@ -93,6 +113,7 @@ async def run_workflow(
     named_outputs: dict[str, list[dict[str, Any]]] = {}
     node_results: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
+    waits_created: list[dict[str, Any]] = []
     captured_wh_response: dict[str, Any] | None = None
 
     def _on_wh_response(spec: dict[str, Any]) -> None:
@@ -103,6 +124,59 @@ async def run_workflow(
 
     done_events: dict[str, asyncio.Event] = {nid: asyncio.Event() for nid in by_id}
     sem = asyncio.Semaphore(max(1, int(max_node_concurrency)))
+
+    def _restore_prior(nid: str, prior_rec: dict[str, Any]) -> None:
+        node = by_id[nid]
+        label = node.get("name") or NODE_BY_TYPE.get(node["type"], {}).get("label", node["type"])
+        outs = prior_rec.get("outputs") or {}
+        flat = [it for plist in outs.values() for it in plist]
+        port_outputs[nid] = outs
+        named_outputs[label] = flat
+        named_outputs[nid] = flat
+        node_results[nid] = {**prior_rec, "reused": True}
+        done_events[nid].set()
+
+    # E5: Hydrate completed upstream nodes + resumed wait node
+    if resume_state:
+        r_nid = resume_state["resume_node_id"]
+        desc = get_descendants(r_nid, edges)
+        prior_map = resume_state.get("prior_node_results") or {}
+        for nid in by_id:
+            if nid != r_nid and nid not in desc and nid in prior_map:
+                _restore_prior(nid, prior_map[nid])
+        if r_nid in by_id:
+            r_node = by_id[r_nid]
+            r_label = r_node.get("name") or NODE_BY_TYPE.get(r_node["type"], {}).get("label", r_node["type"])
+            r_outs = resume_state.get("resume_outputs") or {"main": [{}]}
+            flat = [it for plist in r_outs.values() for it in plist]
+            port_outputs[r_nid] = r_outs
+            named_outputs[r_label] = flat
+            named_outputs[r_nid] = flat
+            node_results[r_nid] = {
+                "node_id": r_nid,
+                "name": r_label,
+                "type": r_node["type"],
+                "status": "success",
+                "attempts": 1,
+                "duration_ms": 0.0,
+                "finished_offset_ms": 0.0,
+                "input_count": len(flat),
+                "output_count": len(flat),
+                "outputs": r_outs,
+                "resumed": True,
+                "resume_meta": resume_state.get("resume_meta") or {},
+                "error": None,
+            }
+            done_events[r_nid].set()
+
+    # E6: Retry from a specific failed node (reuse everything outside retry_from + its descendants)
+    elif retry_from_node_id and prior_node_results:
+        if retry_from_node_id not in by_id:
+            raise ValueError(f"Retry node not found in workflow: {retry_from_node_id}")
+        rerun_set = {retry_from_node_id} | get_descendants(retry_from_node_id, edges)
+        for nid in by_id:
+            if nid not in rerun_set and nid in prior_node_results:
+                _restore_prior(nid, prior_node_results[nid])
 
     async def _emit(ev: dict[str, Any]) -> None:
         if on_event is not None:
@@ -148,7 +222,6 @@ async def run_workflow(
 
     async def _run_one(nid: str) -> None:
         try:
-            # Wait ONLY for direct parents, never unrelated slow branches!
             if parents[nid]:
                 await asyncio.gather(*(done_events[p].wait() for p in parents[nid]))
 
@@ -185,7 +258,6 @@ async def run_workflow(
                     await _emit({"event": "node_done", "result": rec})
                     return
 
-            # Pinned output short-circuit
             pinned = node.get("pinned_output")
             if pinned is not None:
                 pinned_ports = (
@@ -225,6 +297,7 @@ async def run_workflow(
 
                 attempts = 0
                 last_exc: Exception | None = None
+                pause_exc: PauseExecution | None = None
                 outputs: dict[str, list[dict[str, Any]]] | None = None
 
                 while attempts <= max_retries:
@@ -235,6 +308,9 @@ async def run_workflow(
                         break
                     except asyncio.CancelledError:
                         raise
+                    except PauseExecution as p_exc:
+                        pause_exc = p_exc
+                        break
                     except Exception as exc:
                         last_exc = exc
                         if attempts <= max_retries:
@@ -242,6 +318,47 @@ async def run_workflow(
 
                 dur_ms = round((time.perf_counter() - nt0) * 1000, 1)
                 fin_off = round((time.perf_counter() - t0) * 1000, 1)
+
+                if pause_exc is not None:
+                    winfo = {
+                        **pause_exc.wait_info,
+                        "execution_id": ex_id,
+                        "workflow_id": workflow["id"],
+                        "node_id": nid,
+                    }
+                    if store is not None:
+                        store.create_wait(
+                            token=winfo["token"],
+                            execution_id=ex_id,
+                            workflow_id=workflow["id"],
+                            node_id=nid,
+                            node_type=winfo["node_type"],
+                            mode=winfo["mode"],
+                            title=winfo.get("title", ""),
+                            summary=winfo.get("summary", ""),
+                            form_fields=winfo.get("form_fields", ""),
+                            items=winfo.get("items") or in_items,
+                            resume_at=winfo.get("resume_at"),
+                        )
+                    waits_created.append(winfo)
+                    port_outputs[nid] = {}
+                    rec = {
+                        "node_id": nid,
+                        "name": label,
+                        "type": ntype,
+                        "status": "waiting",
+                        "attempts": attempts,
+                        "duration_ms": dur_ms,
+                        "finished_offset_ms": fin_off,
+                        "input_count": len(in_items),
+                        "output_count": 0,
+                        "outputs": {},
+                        "wait": {k: v for k, v in winfo.items() if k != "items"},
+                        "error": None,
+                    }
+                    node_results[nid] = rec
+                    await _emit({"event": "node_done", "result": rec})
+                    return
 
                 if last_exc is None and outputs is not None:
                     flat = [it for port_items in outputs.values() for it in port_items]
@@ -326,7 +443,8 @@ async def run_workflow(
         finally:
             done_events[nid].set()
 
-    tasks = [asyncio.create_task(_run_one(nid)) for nid in by_id]
+    pending_ids = [nid for nid in by_id if not done_events[nid].is_set()]
+    tasks = [asyncio.create_task(_run_one(nid)) for nid in pending_ids]
     status = "success"
     err_summary: str | None = None
     try:
@@ -337,6 +455,8 @@ async def run_workflow(
         if errors:
             status = "error"
             err_summary = "; ".join(errors)
+        elif waits_created:
+            status = "waiting"
     except asyncio.TimeoutError:
         for t in tasks:
             t.cancel()
@@ -366,8 +486,51 @@ async def run_workflow(
     }
     if captured_wh_response is not None:
         result["webhook_response"] = captured_wh_response
+    if waits_created:
+        result["waits"] = [{k: v for k, v in w.items() if k != "items"} for w in waits_created]
     await _emit({"event": "run_done", "execution": result})
     return result
+
+
+async def maybe_trigger_error_workflow(
+    store: Any,
+    workflow: dict[str, Any],
+    execution: dict[str, Any],
+) -> dict[str, Any] | None:
+    """E6: If a run failed and the workflow declares settings.error_workflow_id, trigger it."""
+    if store is None or execution.get("status") != "error":
+        return None
+    if execution.get("trigger_type") == "error_workflow":
+        return None
+    err_wf_id = str((workflow.get("settings") or {}).get("error_workflow_id") or "").strip()
+    if not err_wf_id or err_wf_id == workflow.get("id"):
+        return None
+    err_wf = store.get_workflow(err_wf_id)
+    if not err_wf:
+        return None
+
+    failed_node_rec = next(
+        (r for r in (execution.get("node_results") or {}).values() if r.get("status") == "error"),
+        None,
+    )
+    payload = {
+        "failed_workflow_id": workflow["id"],
+        "failed_workflow_name": workflow.get("name", "Untitled"),
+        "execution_id": execution.get("id", ""),
+        "error": execution.get("error") or "Unknown error",
+        "failed_node": failed_node_rec.get("name", "") if failed_node_rec else "",
+        "failed_node_id": failed_node_rec.get("node_id", "") if failed_node_rec else "",
+        "started_at": execution.get("started_at", ""),
+        "finished_at": execution.get("finished_at", ""),
+    }
+    rec = await run_workflow(
+        err_wf,
+        store.get_secrets_map(),
+        trigger_type="error_workflow",
+        trigger_payload=payload,
+        store=store,
+    )
+    return store.save_execution(rec)
 
 
 async def run_single_node(
@@ -408,6 +571,20 @@ async def run_single_node(
             "input_count": len(in_items),
             "output_count": len(flat),
             "outputs": outputs,
+            "error": None,
+        }
+    except PauseExecution as pause_exc:
+        return {
+            "node_id": node_id,
+            "name": label,
+            "type": ntype,
+            "status": "waiting",
+            "attempts": 1,
+            "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "input_count": len(in_items),
+            "output_count": 0,
+            "outputs": {},
+            "wait": {k: v for k, v in pause_exc.wait_info.items() if k != "items"},
             "error": None,
         }
     except Exception as exc:

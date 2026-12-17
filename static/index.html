@@ -131,8 +131,8 @@
     pointer-events: stroke; cursor: pointer; transition: stroke 0.15s, stroke-width 0.15s;
   }
   .edge-path:hover { stroke: var(--red); stroke-width: 3.4; }
-  .edge-path.true { stroke: rgba(34, 197, 94, 0.75); }
-  .edge-path.false { stroke: rgba(239, 68, 68, 0.7); }
+  .edge-path.true, .edge-path.approved { stroke: rgba(34, 197, 94, 0.75); }
+  .edge-path.false, .edge-path.rejected { stroke: rgba(239, 68, 68, 0.7); }
   .edge-path.error { stroke: rgba(249, 115, 22, 0.85); stroke-dasharray: 6 3; }
   .edge-path.active { stroke: var(--amber-lt); stroke-width: 3; }
   .edge-draft { fill: none; stroke: var(--amber); stroke-width: 2.2; stroke-dasharray: 6 4; pointer-events: none; }
@@ -155,6 +155,7 @@
     box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.28), 0 12px 30px rgba(0, 0, 0, 0.55);
   }
   .node.status-running { border-color: var(--amber-lt); animation: pulse-amber 1s infinite; }
+  .node.status-waiting { border-color: rgba(129, 140, 248, 0.9); box-shadow: 0 0 0 2px rgba(129, 140, 248, 0.25); }
   .node.status-success { border-color: rgba(34, 197, 94, 0.75); }
   .node.status-handled_error { border-color: rgba(249, 115, 22, 0.85); }
   .node.status-pinned { border-color: rgba(168, 85, 247, 0.85); }
@@ -176,6 +177,7 @@
     font-family: 'JetBrains Mono', monospace;
   }
   .badge-run { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+  .badge-wait { background: rgba(129, 140, 248, 0.18); color: #c7d2fe; border: 1px solid rgba(129, 140, 248, 0.48); }
   .badge-ok { background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); }
   .badge-warn { background: rgba(249, 115, 22, 0.16); color: #fb923c; border: 1px solid rgba(249, 115, 22, 0.42); }
   .badge-pin { background: rgba(168, 85, 247, 0.16); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.42); }
@@ -192,8 +194,8 @@
   .port:hover { transform: scale(1.28); border-color: var(--amber-lt); background: var(--amber); }
   .port-in { left: -7px; top: 34px; }
   .port-out { right: -7px; }
-  .port-out.true { border-color: var(--green); }
-  .port-out.false { border-color: var(--red); }
+  .port-out.true, .port-out.approved { border-color: var(--green); }
+  .port-out.false, .port-out.rejected { border-color: var(--red); }
   .port-out.error { border-color: var(--orange); }
   .port-label {
     position: absolute; right: 12px; font-size: 9px; font-weight: 700;
@@ -326,6 +328,7 @@
     <label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);cursor:pointer;">
       <input id="wf-active" type="checkbox" /> Active
     </label>
+    <button class="btn" id="btn-wf-settings" title="Workflow Settings (Error Workflow, Concurrency, Timeout)" style="padding:5px 8px;">⚙</button>
   </div>
 
   <div class="actions">
@@ -391,6 +394,36 @@
       <div class="insp-tab" data-tab="output">Last Output</div>
     </div>
     <div class="insp-body" id="insp-body"></div>
+  </div>
+</div>
+
+<!-- Workflow Settings Modal (E3/E6) -->
+<div class="modal-bg" id="modal-wf-settings">
+  <div class="modal" style="width:480px;">
+    <div class="modal-head">
+      <span>Workflow Settings</span>
+      <button class="btn" onclick="closeModal('modal-wf-settings')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label>Error Workflow (auto-triggered when this flow fails)</label>
+        <select id="wfs-error-wf"></select>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div class="field">
+          <label>Max Concurrent Runs</label>
+          <input id="wfs-max-conc" type="number" min="1" max="50" value="4" />
+        </div>
+        <div class="field">
+          <label>Run Timeout (seconds)</label>
+          <input id="wfs-timeout" type="number" min="5" max="3600" value="120" />
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+        <button class="btn" onclick="closeModal('modal-wf-settings')">Cancel</button>
+        <button class="btn btn-primary" id="btn-save-wf-settings">Save Settings</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -614,6 +647,8 @@ function renderEdges() {
     const cls = ['edge-path'];
     if (e.sourceHandle === 'true') cls.push('true');
     if (e.sourceHandle === 'false') cls.push('false');
+    if (e.sourceHandle === 'approved') cls.push('approved');
+    if (e.sourceHandle === 'rejected') cls.push('rejected');
     if (e.sourceHandle === 'error') cls.push('error');
     const tgtStatus = state.lastExec?.node_results?.[e.target]?.status;
     if (tgtStatus === 'success' || tgtStatus === 'pinned' || tgtStatus === 'handled_error') cls.push('active');
@@ -668,10 +703,12 @@ function renderGraph() {
       badge = `<div class="node-badge badge-pin">📌 pinned · ${cnt} item${cnt === 1 ? '' : 's'}</div>`;
     } else if (res) {
       const tries = res.attempts && res.attempts > 1 ? ` · ${res.attempts} tries` : '';
+      const reusedTag = res.reused ? ' · reused' : '';
       if (res.status === 'running') badge = `<div class="node-badge badge-run">● running…</div>`;
+      else if (res.status === 'waiting') badge = `<div class="node-badge badge-wait">⏸ waiting</div>`;
       else if (res.status === 'pinned') badge = `<div class="node-badge badge-pin">📌 pinned · ${res.output_count} item${res.output_count === 1 ? '' : 's'}</div>`;
       else if (res.status === 'handled_error') badge = `<div class="node-badge badge-warn">⚠ error routed · ${res.duration_ms}ms</div>`;
-      else if (res.status === 'success') badge = `<div class="node-badge badge-ok">✓ ${res.duration_ms}ms · ${res.output_count} item${res.output_count === 1 ? '' : 's'}${tries}</div>`;
+      else if (res.status === 'success') badge = `<div class="node-badge badge-ok">✓ ${res.duration_ms}ms · ${res.output_count} item${res.output_count === 1 ? '' : 's'}${tries}${reusedTag}</div>`;
       else if (res.status === 'error') badge = `<div class="node-badge badge-err">✕ error${tries}</div>`;
       else badge = `<div class="node-badge badge-skip">○ skipped</div>`;
     }
@@ -849,18 +886,29 @@ function renderInspector() {
     }
     const displayOutputs = res ? res.outputs : node.pinned_output;
     const status = res ? res.status : 'pinned';
-    const badgeCls = status === 'success' ? 'badge-ok' : status === 'pinned' ? 'badge-pin' : status === 'handled_error' ? 'badge-warn' : status === 'running' ? 'badge-run' : status === 'error' ? 'badge-err' : 'badge-skip';
+    const badgeCls = status === 'success' ? 'badge-ok' : status === 'waiting' ? 'badge-wait' : status === 'pinned' ? 'badge-pin' : status === 'handled_error' ? 'badge-warn' : status === 'running' ? 'badge-run' : status === 'error' ? 'badge-err' : 'badge-skip';
+    const waitLink = res?.wait?.approve_url || res?.wait?.resume_url || '';
     body.innerHTML = `
       <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap;align-items:center;">
         <span class="node-badge ${badgeCls}">${status.toUpperCase()}</span>
         ${res ? `<span class="node-badge badge-skip">${res.duration_ms} ms</span>` : ''}
         ${res ? `<span class="node-badge badge-skip">in: ${res.input_count} · out: ${res.output_count}</span>` : ''}
+        ${res?.reused ? `<span class="node-badge badge-pin">REUSED</span>` : ''}
       </div>
-      <div style="display:flex;gap:6px;margin-bottom:12px;">
+      <div style="display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap;">
         <button class="btn" id="btn-pin-toggle" style="font-size:11.5px;padding:5px 10px;border-color:rgba(168,85,247,0.45);color:#d8b4fe;">
           ${isPinned ? '✕ Unpin Output' : '📌 Pin Output'}
         </button>
+        ${state.lastExec?.id ? `<button class="btn" id="btn-retry-here" style="font-size:11.5px;padding:5px 10px;border-color:rgba(245,158,11,0.5);color:var(--amber-lt);" title="Reuse upstream outputs and re-run from this node">↻ Retry from here</button>` : ''}
       </div>
+      ${waitLink ? `
+        <div style="margin-bottom:12px;padding:10px;border-radius:9px;background:rgba(129,140,248,0.1);border:1px solid rgba(129,140,248,0.4);">
+          <div style="font-size:11px;font-weight:700;color:#c7d2fe;margin-bottom:6px;">Paused — Awaiting Human / Callback Resume</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <a class="btn btn-primary" href="${escapeHtml(waitLink)}" target="_blank" style="text-decoration:none;font-size:11.5px;padding:5px 10px;">✋ Open Approval / Resume Page</a>
+            <button class="btn" id="btn-refresh-wait" style="font-size:11.5px;padding:5px 10px;">↻ Refresh Status</button>
+          </div>
+        </div>` : ''}
       ${res?.error ? `<div class="json-box" style="border-color:var(--red);color:#fca5a5;margin-bottom:10px;">${escapeHtml(res.error)}</div>` : ''}
       <div style="font-size:11px;font-weight:700;color:var(--amber);text-transform:uppercase;letter-spacing:0.08em;margin-bottom:6px;">${isPinned ? 'Pinned Output Data' : 'Output Items (by port)'}</div>
       <div class="json-box">${escapeHtml(JSON.stringify(displayOutputs, null, 2))}</div>
@@ -877,6 +925,34 @@ function renderInspector() {
         }
         renderGraph();
         renderInspector();
+      };
+    }
+    const retryBtn = document.getElementById('btn-retry-here');
+    if (retryBtn) {
+      retryBtn.onclick = async () => {
+        try {
+          await saveCurrent({ silent: true });
+          const retried = await api(`/api/executions/${state.lastExec.id}/retry-from/${node.id}`, { method: 'POST' });
+          state.lastExec = retried;
+          renderGraph();
+          renderInspector();
+          document.getElementById('run-summary').innerHTML = retried.status === 'success'
+            ? `<b>↻ Retried OK</b> · from "${escapeHtml(node.name)}" in ${retried.duration_ms}ms`
+            : `<b style="color:var(--red);">✕ Retry Error</b> · ${escapeHtml(retried.error || 'failed')}`;
+          toast(`Retried from "${node.name}" (${retried.status})`);
+        } catch (err) {
+          toast(`Retry failed: ${err.message}`);
+        }
+      };
+    }
+    const refreshWaitBtn = document.getElementById('btn-refresh-wait');
+    if (refreshWaitBtn && state.lastExec?.id) {
+      refreshWaitBtn.onclick = async () => {
+        const latest = await api(`/api/executions/${state.lastExec.id}`);
+        state.lastExec = latest;
+        renderGraph();
+        renderInspector();
+        toast(`Execution status: ${latest.status}`);
       };
     }
     return;
@@ -1184,13 +1260,15 @@ async function runCurrent() {
       document.querySelectorAll('.insp-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'output'));
       renderGraph();
       renderInspector();
-      const ran = Object.values(finalExec.node_results).filter(r => ['success', 'pinned', 'handled_error'].includes(r.status)).length;
+      const ran = Object.values(finalExec.node_results).filter(r => ['success', 'pinned', 'handled_error', 'waiting'].includes(r.status)).length;
       document.getElementById('run-summary').innerHTML = finalExec.status === 'success'
         ? `<b>✓ Success</b> · ${ran} nodes executed in ${finalExec.duration_ms}ms`
-        : finalExec.status === 'cancelled'
-          ? `<b style="color:var(--orange);">■ Stopped</b> · cancelled by user`
-          : `<b style="color:var(--red);">✕ Error</b> · ${escapeHtml(finalExec.error || 'failed')}`;
-      toast(finalExec.status === 'success' ? `Streamed ${ran} nodes in ${finalExec.duration_ms}ms` : finalExec.status === 'cancelled' ? 'Execution stopped' : 'Workflow finished with error');
+        : finalExec.status === 'waiting'
+          ? `<b style="color:#c7d2fe;">⏸ Waiting</b> · open paused node to approve / resume`
+          : finalExec.status === 'cancelled'
+            ? `<b style="color:var(--orange);">■ Stopped</b> · cancelled by user`
+            : `<b style="color:var(--red);">✕ Error</b> · ${escapeHtml(finalExec.error || 'failed')}`;
+      toast(finalExec.status === 'success' ? `Streamed ${ran} nodes in ${finalExec.duration_ms}ms` : finalExec.status === 'waiting' ? 'Workflow paused — awaiting approval / resume' : finalExec.status === 'cancelled' ? 'Execution stopped' : 'Workflow finished with error');
     }
   } catch (err) {
     toast(`Run failed: ${err.message}`);
@@ -1285,6 +1363,29 @@ document.getElementById('btn-reload-plugins').onclick = async () => {
   toast(`Reloaded catalog (${data.count} nodes)`);
 };
 document.getElementById('btn-save').onclick = () => saveCurrent();
+document.getElementById('btn-wf-settings').onclick = () => {
+  if (!state.current) return;
+  const s = state.current.settings || {};
+  const sel = document.getElementById('wfs-error-wf');
+  sel.innerHTML = `<option value="">(None)</option>` + state.workflows
+    .filter(w => w.id !== state.current.id)
+    .map(w => `<option value="${w.id}" ${s.error_workflow_id === w.id ? 'selected' : ''}>${escapeHtml(w.name)}</option>`)
+    .join('');
+  document.getElementById('wfs-max-conc').value = s.max_concurrency ?? 4;
+  document.getElementById('wfs-timeout').value = s.run_timeout_s ?? 120;
+  openModal('modal-wf-settings');
+};
+document.getElementById('btn-save-wf-settings').onclick = async () => {
+  if (!state.current) return;
+  state.current.settings = {
+    ...(state.current.settings || {}),
+    error_workflow_id: document.getElementById('wfs-error-wf').value || '',
+    max_concurrency: Number(document.getElementById('wfs-max-conc').value || 4),
+    run_timeout_s: Number(document.getElementById('wfs-timeout').value || 120),
+  };
+  closeModal('modal-wf-settings');
+  await saveCurrent();
+};
 document.getElementById('btn-run').onclick = runCurrent;
 document.getElementById('btn-test-node').onclick = runSingleSelectedNode;
 document.getElementById('btn-new').onclick = async () => {

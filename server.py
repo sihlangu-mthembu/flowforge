@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import os
 import time
@@ -13,16 +14,16 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from croniter import croniter
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import flowforge.nodes as ff_nodes
-from flowforge.engine import TRIGGER_TYPES, run_single_node, run_workflow
+from flowforge.engine import TRIGGER_TYPES, maybe_trigger_error_workflow, run_single_node, run_workflow
 from flowforge.expressions import ExpressionError, resolve_value
 from flowforge.importer import import_n8n_workflow
 from flowforge.queue import JobQueue
@@ -83,25 +84,87 @@ def verify_webhook_auth(secret: str, headers: Any, raw_body: bytes) -> bool:
     return False
 
 
+async def _resume_consumed_wait(wait_rec: dict[str, Any], resume_data: dict[str, Any]) -> dict[str, Any]:
+    """E5: Resume a paused workflow execution from its persisted Wait / Human Approval checkpoint."""
+    wf = store.get_workflow(wait_rec["workflow_id"])
+    if not wf:
+        raise HTTPException(status_code=404, detail=f"Workflow not found: {wait_rec['workflow_id']}")
+    prior_ex = store.get_execution(wait_rec["execution_id"])
+    prior_results = (prior_ex or {}).get("node_results") or {}
+    waiting_items = wait_rec.get("items") or [{}]
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    if wait_rec["node_type"] == "human_approval":
+        decision = str(resume_data.get("decision") or "approved").strip().lower()
+        if decision not in ("approved", "rejected"):
+            decision = "rejected" if decision in ("reject", "deny", "denied", "no", "false") else "approved"
+        approver = str(resume_data.get("approver") or "Local Approver").strip()
+        comment = str(resume_data.get("comment") or "").strip()
+        enriched = [
+            {
+                **it,
+                "approval_decision": decision,
+                "approval_comment": comment,
+                "approver": approver,
+                "approved_at": now_iso,
+            }
+            for it in waiting_items
+        ]
+        resume_outputs = {decision: enriched}
+        resume_meta = {"decision": decision, "approver": approver, "comment": comment, "approved_at": now_iso}
+    else:
+        enriched = [{**it, **(resume_data if isinstance(resume_data, dict) else {}), "resumed_at": now_iso} for it in waiting_items]
+        resume_outputs = {"main": enriched}
+        resume_meta = {"mode": wait_rec["mode"], "resumed_at": now_iso, "data": resume_data}
+
+    rec = await run_workflow(
+        wf,
+        store.get_secrets_map(),
+        trigger_type=(prior_ex or {}).get("trigger_type", "resume"),
+        store=store,
+        execution_id=wait_rec["execution_id"],
+        resume_state={
+            "prior_node_results": prior_results,
+            "resume_node_id": wait_rec["node_id"],
+            "resume_outputs": resume_outputs,
+            "resume_meta": resume_meta,
+        },
+    )
+    saved = store.save_execution(rec)
+    if saved["status"] == "error":
+        await maybe_trigger_error_workflow(store, wf, saved)
+    return saved
+
+
 async def _scheduler_loop() -> None:
-    """Poll active workflows with schedule_trigger nodes every 5 seconds and enqueue due runs."""
+    """Poll due cron schedules and due durable Wait timers (surviving restarts)."""
+    tick = 0
     while True:
         try:
-            now_ts = time.time()
-            for wf in store.list_workflows():
-                if not wf.get("active"):
-                    continue
-                sched_nodes = [n for n in wf.get("nodes", []) if n.get("type") == "schedule_trigger"]
-                if not sched_nodes:
-                    continue
-                cfg = sched_nodes[0].get("config") or {}
-                last = _last_scheduled.get(wf["id"], 0.0)
-                if is_schedule_due(cfg, last, now_ts):
-                    _last_scheduled[wf["id"]] = now_ts
-                    job_queue.enqueue(wf, trigger_type="schedule", payload=None)
+            # E5: Resume any duration / until_date waits whose resume_at has passed
+            for w in store.list_due_waits():
+                consumed = store.consume_wait(w["token"], w["execution_id"])
+                if consumed:
+                    asyncio.create_task(_resume_consumed_wait(consumed, {"resumed_by": "timer"}))
+
+            # Cron / interval triggers every ~5 seconds
+            if tick % 5 == 0:
+                now_ts = time.time()
+                for wf in store.list_workflows():
+                    if not wf.get("active"):
+                        continue
+                    sched_nodes = [n for n in wf.get("nodes", []) if n.get("type") == "schedule_trigger"]
+                    if not sched_nodes:
+                        continue
+                    cfg = sched_nodes[0].get("config") or {}
+                    last = _last_scheduled.get(wf["id"], 0.0)
+                    if is_schedule_due(cfg, last, now_ts):
+                        _last_scheduled[wf["id"]] = now_ts
+                        job_queue.enqueue(wf, trigger_type="schedule", payload=None)
+            tick += 1
         except Exception:
             pass
-        await asyncio.sleep(5)
+        await asyncio.sleep(1)
 
 
 @asynccontextmanager
@@ -273,6 +336,8 @@ async def run_workflow_endpoint(wf_id: str, request: Request):
         run_timeout_s=float(run_timeout) if run_timeout else None,
     )
     saved = store.save_execution(rec)
+    if saved["status"] == "error":
+        await maybe_trigger_error_workflow(store, wf, saved)
     return saved
 
 
@@ -312,6 +377,8 @@ async def run_workflow_stream_endpoint(wf_id: str, request: Request):
                 run_timeout_s=float(run_timeout) if run_timeout else None,
             )
             saved = store.save_execution(rec)
+            if saved["status"] == "error":
+                await maybe_trigger_error_workflow(store, wf, saved)
             await queue.put({"event": "run_done", "execution": saved})
         except asyncio.CancelledError:
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -440,6 +507,150 @@ def get_execution(ex_id: str):
     if not ex:
         raise HTTPException(status_code=404, detail="Execution not found")
     return ex
+
+
+@app.post("/api/executions/{ex_id}/retry-from/{node_id}")
+async def retry_from_node_endpoint(ex_id: str, node_id: str):
+    """E6: Reuse saved upstream outputs and re-run from node_id using the current workflow version."""
+    prior_ex = store.get_execution(ex_id)
+    if not prior_ex:
+        raise HTTPException(status_code=404, detail="Execution not found")
+    wf = store.get_workflow(prior_ex["workflow_id"])
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    if not any(n["id"] == node_id for n in wf.get("nodes", [])):
+        raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found in current workflow")
+    run_timeout = (wf.get("settings") or {}).get("run_timeout_s")
+    rec = await run_workflow(
+        wf,
+        store.get_secrets_map(),
+        trigger_type="retry",
+        store=store,
+        run_timeout_s=float(run_timeout) if run_timeout else None,
+        retry_from_node_id=node_id,
+        prior_node_results=prior_ex.get("node_results") or {},
+    )
+    saved = store.save_execution(rec)
+    if saved["status"] == "error":
+        await maybe_trigger_error_workflow(store, wf, saved)
+    return saved
+
+
+@app.post("/api/executions/{ex_id}/retry")
+async def retry_failed_execution_endpoint(ex_id: str):
+    """E6: Auto-detect the first failed node in ex_id and retry from there."""
+    prior_ex = store.get_execution(ex_id)
+    if not prior_ex:
+        raise HTTPException(status_code=404, detail="Execution not found")
+    failed_nid = next(
+        (nid for nid, r in (prior_ex.get("node_results") or {}).items() if r.get("status") == "error"),
+        None,
+    )
+    if not failed_nid:
+        raise HTTPException(status_code=400, detail="Execution has no failed node to retry from")
+    return await retry_from_node_endpoint(ex_id, failed_nid)
+
+
+@app.get("/api/waits")
+def list_pending_waits(status: str = "pending"):
+    return {"waits": store.list_waits(status=status if status != "all" else None)}
+
+
+def _render_wait_html(wait_rec: dict[str, Any]) -> str:
+    is_approval = wait_rec["node_type"] == "human_approval"
+    title = html.escape(wait_rec.get("title") or ("Approval Required" if is_approval else "Resume Workflow"))
+    summary = html.escape(wait_rec.get("summary") or "")
+    items_pretty = html.escape(json.dumps(wait_rec.get("items") or [], indent=2))
+    action = f"/resume/{wait_rec['execution_id']}/{wait_rec['token']}"
+    if is_approval:
+        fields_html = """
+          <label>Your Name</label>
+          <input name="approver" type="text" placeholder="e.g. Finance Reviewer" required />
+          <label>Comment / Rationale</label>
+          <textarea name="comment" placeholder="Optional approval or rejection rationale..."></textarea>
+          <div class="btns">
+            <button type="submit" name="decision" value="approved" class="btn-ok">✓ Approve &amp; Continue</button>
+            <button type="submit" name="decision" value="rejected" class="btn-no">✕ Reject</button>
+          </div>"""
+    else:
+        fields = [f.strip() for f in (wait_rec.get("form_fields") or "comment").split(",") if f.strip()]
+        inputs = "".join(
+            f'<label>{html.escape(f)}</label><input name="{html.escape(f)}" type="text" placeholder="Enter {html.escape(f)}" />'
+            for f in fields
+        )
+        fields_html = f'{inputs}<div class="btns"><button type="submit" class="btn-ok">▶ Submit &amp; Resume</button></div>'
+
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/>
+<title>FlowForge — {title}</title>
+<style>
+  body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#090d16;color:#f1f5f9;font-family:Inter,system-ui,sans-serif;padding:20px;}}
+  .card{{width:540px;max-width:100%;background:#0e1525;border:1px solid rgba(245,158,11,.45);border-radius:14px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.6);}}
+  .pill{{display:inline-block;padding:3px 9px;border-radius:99px;font-size:11px;font-weight:700;background:rgba(245,158,11,.16);color:#fbbf24;text-transform:uppercase;letter-spacing:.08em;margin-bottom:10px;}}
+  h1{{margin:0 0 8px;font-size:20px;}} p{{color:#94a3b8;margin:0 0 14px;line-height:1.5;}}
+  pre{{background:#070b13;border:1px solid rgba(148,163,184,.18);border-radius:9px;padding:10px;font-size:11.5px;color:#cbd5e1;overflow:auto;max-height:180px;margin:0 0 16px;}}
+  label{{display:block;font-size:11.5px;font-weight:600;color:#94a3b8;margin:10px 0 5px;}}
+  input,textarea{{width:100%;box-sizing:border-box;background:#0a101d;color:#f1f5f9;border:1px solid rgba(148,163,184,.22);border-radius:8px;padding:9px 11px;font-size:13px;font-family:inherit;}}
+  textarea{{min-height:80px;}}
+  .btns{{display:flex;gap:10px;margin-top:16px;}}
+  button{{flex:1;padding:10px 14px;border-radius:9px;font-weight:700;font-size:13px;cursor:pointer;border:none;}}
+  .btn-ok{{background:linear-gradient(90deg,#f59e0b,#f97316);color:#090d16;}}
+  .btn-no{{background:rgba(239,68,68,.16);color:#f87171;border:1px solid rgba(239,68,68,.45);}}
+</style></head><body><div class="card">
+  <div class="pill">FlowForge · {"Human Approval" if is_approval else "Wait / Form Resume"}</div>
+  <h1>{title}</h1>
+  <p>{summary}</p>
+  <pre>{items_pretty}</pre>
+  <form method="POST" action="{action}">{fields_html}</form>
+</div></body></html>"""
+
+
+@app.get("/approve/{ex_id}/{token}", response_class=HTMLResponse)
+@app.get("/resume/{ex_id}/{token}", response_class=HTMLResponse)
+def get_wait_page(ex_id: str, token: str):
+    w = store.get_wait(token)
+    if not w or w["execution_id"] != ex_id:
+        return HTMLResponse("<h2>Wait / approval link not found.</h2>", status_code=404)
+    if w["status"] != "pending":
+        return HTMLResponse(
+            "<body style='background:#090d16;color:#f1f5f9;font-family:sans-serif;padding:40px;text-align:center;'>"
+            "<h2>Already completed</h2><p>This one-time link has already been used.</p>"
+            "<a href='/' style='color:#fbbf24;'>Return to FlowForge Studio</a></body>",
+            status_code=409,
+        )
+    return HTMLResponse(_render_wait_html(w))
+
+
+@app.post("/approve/{ex_id}/{token}")
+@app.post("/resume/{ex_id}/{token}")
+async def post_resume_wait(ex_id: str, token: str, request: Request):
+    """E5: Consume one-time resume/approval token and finish the paused execution."""
+    consumed = store.consume_wait(token, ex_id)
+    if not consumed:
+        raise HTTPException(status_code=404, detail="Pending wait token not found or already consumed")
+
+    ctype = (request.headers.get("content-type") or "").lower()
+    is_html_form = "application/x-www-form-urlencoded" in ctype or "multipart/form-data" in ctype
+    raw = await request.body()
+    data: dict[str, Any] = {}
+    if is_html_form:
+        parsed_qs = parse_qs(raw.decode("utf-8", errors="replace"))
+        data = {k: v[0] if len(v) == 1 else v for k, v in parsed_qs.items()}
+    elif raw:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+            data = parsed if isinstance(parsed, dict) else {"value": parsed}
+        except ValueError:
+            data = {"body": raw.decode("utf-8", errors="replace")}
+
+    saved = await _resume_consumed_wait(consumed, data)
+    if is_html_form:
+        return HTMLResponse(
+            f"<body style='background:#090d16;color:#f1f5f9;font-family:sans-serif;padding:40px;text-align:center;'>"
+            f"<h2 style='color:#4ade80;'>✓ Workflow Resumed ({html.escape(saved['status'].upper())})</h2>"
+            f"<p>Execution <code>{html.escape(saved['id'])}</code> completed in {saved['duration_ms']}ms.</p>"
+            f"<a href='/' style='color:#fbbf24;'>Return to FlowForge Studio</a></body>"
+        )
+    return saved
 
 
 @app.get("/api/secrets")

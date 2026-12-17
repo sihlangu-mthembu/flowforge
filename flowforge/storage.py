@@ -56,6 +56,24 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, created_at ASC);
 
+CREATE TABLE IF NOT EXISTS waits (
+    token         TEXT PRIMARY KEY,
+    execution_id  TEXT NOT NULL,
+    workflow_id   TEXT NOT NULL,
+    node_id       TEXT NOT NULL,
+    node_type     TEXT NOT NULL,
+    mode          TEXT NOT NULL,
+    title         TEXT NOT NULL DEFAULT '',
+    summary       TEXT NOT NULL DEFAULT '',
+    form_fields   TEXT NOT NULL DEFAULT '',
+    items_json    TEXT NOT NULL DEFAULT '[]',
+    resume_at     TEXT,
+    status        TEXT NOT NULL DEFAULT 'pending',
+    created_at    TEXT NOT NULL,
+    resumed_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_waits_status ON waits (status, resume_at);
+
 CREATE TABLE IF NOT EXISTS secrets (
     key        TEXT PRIMARY KEY,
     value_b64  TEXT NOT NULL,
@@ -280,6 +298,7 @@ class Store:
             )
 
     def mark_interrupted_on_startup(self) -> int:
+        """Mark leftover queued/running jobs as interrupted, preserving 'waiting' runs across restarts."""
         now = _now()
         with self._conn() as conn:
             cur1 = conn.execute(
@@ -291,6 +310,119 @@ class Store:
                 (now,),
             )
             return max(cur1.rowcount, cur2.rowcount)
+
+    # --- Wait & Human Approval Persistence (E5) ---
+    def create_wait(
+        self,
+        *,
+        token: str,
+        execution_id: str,
+        workflow_id: str,
+        node_id: str,
+        node_type: str,
+        mode: str,
+        title: str = "",
+        summary: str = "",
+        form_fields: str = "",
+        items: list[dict[str, Any]] | None = None,
+        resume_at: str | None = None,
+    ) -> dict[str, Any]:
+        now = _now()
+        secret_vals = list(self.get_secrets_map().values())
+        clean_items = redact_secrets(items or [], secret_vals)
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO waits
+                    (token, execution_id, workflow_id, node_id, node_type, mode,
+                     title, summary, form_fields, items_json, resume_at, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    token,
+                    execution_id,
+                    workflow_id,
+                    node_id,
+                    node_type,
+                    mode,
+                    title,
+                    summary,
+                    form_fields,
+                    json.dumps(clean_items),
+                    resume_at,
+                    now,
+                ),
+            )
+        return self.get_wait(token) or {}
+
+    def get_wait(self, token: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM waits WHERE token = ?", (token,)).fetchone()
+            return self._row_to_wait(row) if row else None
+
+    def list_waits(self, status: str | None = "pending") -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM waits WHERE status = ? ORDER BY created_at DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM waits ORDER BY created_at DESC LIMIT 50").fetchall()
+            return [self._row_to_wait(r) for r in rows]
+
+    def list_due_waits(self, now_iso: str | None = None) -> list[dict[str, Any]]:
+        cutoff = now_iso or _now()
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM waits
+                WHERE status = 'pending' AND resume_at IS NOT NULL AND resume_at <= ?
+                ORDER BY resume_at ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+            return [self._row_to_wait(r) for r in rows]
+
+    def consume_wait(self, token: str, execution_id: str) -> dict[str, Any] | None:
+        """Atomically mark a pending wait as resumed so one-time links cannot be replayed."""
+        now = _now()
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM waits WHERE token = ? AND execution_id = ? AND status = 'pending'",
+                (token, execution_id),
+            ).fetchone()
+            if not row:
+                return None
+            cur = conn.execute(
+                "UPDATE waits SET status = 'resumed', resumed_at = ? WHERE token = ? AND status = 'pending'",
+                (now, token),
+            )
+            if cur.rowcount == 0:
+                return None
+            out = self._row_to_wait(row)
+            out["status"] = "resumed"
+            out["resumed_at"] = now
+            return out
+
+    @staticmethod
+    def _row_to_wait(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "token": row["token"],
+            "execution_id": row["execution_id"],
+            "workflow_id": row["workflow_id"],
+            "node_id": row["node_id"],
+            "node_type": row["node_type"],
+            "mode": row["mode"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "form_fields": row["form_fields"],
+            "items": json.loads(row["items_json"] or "[]"),
+            "resume_at": row["resume_at"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "resumed_at": row["resumed_at"],
+        }
 
     def list_executions(self, workflow_id: str | None = None, limit: int = 40) -> list[dict[str, Any]]:
         with self._conn() as conn:

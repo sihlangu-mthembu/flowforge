@@ -23,18 +23,26 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
 - **Durable SQLite Job Queue & Stop Control (E3) + Respond to Webhook (E4):**
   - Background queue dispatches runs from SQLite `jobs` with per-workflow concurrency limits (`settings.max_concurrency`), run timeouts, startup `interrupted` recovery, and instant cancellation (`■ Stop` / `POST /api/executions/{id}/cancel`).
   - `Respond to Webhook` sets custom HTTP status codes, headers, and JSON/text bodies from anywhere in a workflow.
-- **22 Nodes (20 Built-ins + 2 Drop-in Plugins):**
+- **Durable Wait / Resume & Human Approval (E5):**
+  - `Wait / Resume` pauses workflows durably in SQLite (surviving server restarts!) across 4 modes: `duration`, `until_date`, `callback` (`/resume/{execution_id}/{token}`), and `form` (hosted local HTML form).
+  - `Human Approval` creates a one-time Approve / Reject page (`/approve/{execution_id}/{token}`) with approver name and comment, routing items down the `approved` or `rejected` port on resume.
+- **Retry from Failed Node & Error Workflow (E6):**
+  - `↻ Retry from here` (`POST /api/executions/{id}/retry-from/{node_id}` or `/retry`) reuses saved upstream node outputs and re-executes only from the failed node onward against the current workflow version.
+  - Workflows can configure an **Error Workflow** (`⚙` Workflow Settings -> `error_workflow_id`) that automatically fires on failure with the failed node, error, and execution ID.
+- **24 Nodes (22 Built-ins + 2 Drop-in Plugins):**
   - *Triggers (3):* Manual Trigger, Live HTTP Webhook (POST-only default + HMAC/Bearer/Secret auth), Schedule Trigger (5-field Cron or interval)
   - *Actions (8):* HTTP Request, AI / LLM, AI Agent (Tools), **Respond to Webhook**, Notify (Slack/Discord), SQLite Query, Python Code (subprocess), Local File I/O
-  - *Logic (5):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay
+  - *Logic (7):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, **Wait / Resume**, **Human Approval**
   - *Data (4):* Set Fields, Filter Items, Split Out, Merge
   - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build (hot-reload via `↻`)
-- **5 Seeded Starter Workflows:**
+- **7 Seeded Starter Workflows:**
   1. *Live USD/ZAR FX Alert Pipeline*
   2. *Webhook Invoice Triage Router*
   3. *Batch Orders → Split, Filter & SQLite*
   4. *Parallel + Error Port + Sub-Workflow + Plugin*
   5. *Quote API — Expressions & Custom 201 Reply (E1/E4)*
+  6. *Four-Eyes Payment Approval (E5)*
+  7. *Error Alert Handler (E6)*
 
 ## Quickstart (Local Python)
 
@@ -70,7 +78,7 @@ docker compose up -d
 
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
-- **Not yet implemented (next roadmap milestones):** Wait & Resume / Human Approval (`E5`), Retry from Failed Node & Error Workflow (`E6`), Binary file attachments (`E7`), Workflow version history & git export-all (`E8`), Run Tool allowlist bridge (`T1`), LiteLLM & checked extraction (`A1–A2`), MCP client/server (`A4`), and editor undo/redo/sticky notes (Phase 5).
+- **Not yet implemented (next roadmap milestones):** Binary file attachments (`E7`), Workflow version history & git export-all (`E8`), Run history filters & replay (`E9`), Run Tool allowlist bridge (`T1`), LiteLLM & checked extraction (`A1–A2`), MCP client/server (`A4`), and editor undo/redo/sticky notes (Phase 5).
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

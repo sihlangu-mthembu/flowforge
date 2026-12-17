@@ -326,3 +326,112 @@ def seed_if_empty(store: Store) -> None:
             ],
         }
     )
+
+    store.save_workflow(
+        {
+            "id": "wf_error_notifier",
+            "name": "Error Alert Handler (E6)",
+            "description": "Triggered automatically whenever another workflow fails (configure via Workflow Settings -> Error Workflow). Appends structured alerts to data/workspace/error_alerts.log.",
+            "active": True,
+            "nodes": [
+                {
+                    "id": "en1",
+                    "type": "manual_trigger",
+                    "name": "Error Event",
+                    "x": 70,
+                    "y": 190,
+                    "config": {
+                        "payload": '{"failed_workflow_name": "Sample Flow", "failed_node": "Step 3", "error": "TimeoutError", "execution_id": "ex_sample"}'
+                    },
+                },
+                {
+                    "id": "en2",
+                    "type": "set_fields",
+                    "name": "Format Alert",
+                    "x": 360,
+                    "y": 190,
+                    "config": {
+                        "fields": '{"alert_line": "[{{ $now }}] FAIL {{ $json.failed_workflow_name }} :: {{ $json.failed_node }} ({{ $json.execution_id }}) -> {{ $json.error }}"}',
+                        "keep_existing": True,
+                    },
+                },
+                {
+                    "id": "en3",
+                    "type": "file_io",
+                    "name": "Append Alert Log",
+                    "x": 660,
+                    "y": 190,
+                    "config": {
+                        "operation": "append_line",
+                        "filename": "error_alerts.log",
+                        "content": "{{ $json.alert_line }}",
+                    },
+                },
+            ],
+            "edges": [
+                {"id": "ene1", "source": "en1", "sourceHandle": "main", "target": "en2", "targetHandle": "main"},
+                {"id": "ene2", "source": "en2", "sourceHandle": "main", "target": "en3", "targetHandle": "main"},
+            ],
+        }
+    )
+
+    store.save_workflow(
+        {
+            "id": "wf_payment_approval",
+            "name": "Four-Eyes Payment Approval (E5)",
+            "description": "Pauses for a human reviewer on a one-time local Approve/Reject page (survives server restarts), then routes to Release Payment or Log Rejection.",
+            "active": True,
+            "settings": {"error_workflow_id": "wf_error_notifier", "max_concurrency": 4, "run_timeout_s": 60},
+            "nodes": [
+                {
+                    "id": "ap1",
+                    "type": "manual_trigger",
+                    "name": "Payment Request",
+                    "x": 60,
+                    "y": 190,
+                    "config": {
+                        "payload": '{"invoice_id": "PAY-2026-412", "vendor": "Transnet Freight", "amount": 48500, "currency": "ZAR"}'
+                    },
+                },
+                {
+                    "id": "ap2",
+                    "type": "human_approval",
+                    "name": "Manager Sign-Off",
+                    "x": 350,
+                    "y": 190,
+                    "config": {
+                        "title": "Approve Payment {{ $json.invoice_id }}",
+                        "summary": "Vendor: {{ $json.vendor }} | Amount: {{ $json.currency }} {{ $json.amount }}",
+                        "approver_hint": "Finance Director",
+                    },
+                },
+                {
+                    "id": "ap3",
+                    "type": "set_fields",
+                    "name": "Release Payment",
+                    "x": 670,
+                    "y": 95,
+                    "config": {
+                        "fields": '{"payment_status": "RELEASED", "released_by": "{{ $json.approver }}", "note": "{{ $json.approval_comment }}"}',
+                        "keep_existing": True,
+                    },
+                },
+                {
+                    "id": "ap4",
+                    "type": "set_fields",
+                    "name": "Log Rejection",
+                    "x": 670,
+                    "y": 295,
+                    "config": {
+                        "fields": '{"payment_status": "REJECTED", "rejected_by": "{{ $json.approver }}", "reason": "{{ $json.approval_comment }}"}',
+                        "keep_existing": True,
+                    },
+                },
+            ],
+            "edges": [
+                {"id": "ape1", "source": "ap1", "sourceHandle": "main", "target": "ap2", "targetHandle": "main"},
+                {"id": "ape2", "source": "ap2", "sourceHandle": "approved", "target": "ap3", "targetHandle": "main"},
+                {"id": "ape3", "source": "ap2", "sourceHandle": "rejected", "target": "ap4", "targetHandle": "main"},
+            ],
+        }
+    )

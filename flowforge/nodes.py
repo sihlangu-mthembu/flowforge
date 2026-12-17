@@ -10,6 +10,7 @@ import json
 import math
 import operator
 import re
+import secrets as py_secrets
 import sqlite3
 import sys
 import time
@@ -23,6 +24,14 @@ from flowforge.expressions import resolve_value
 from flowforge.plugins import load_plugins
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent / "data" / "workspace"
+
+
+class PauseExecution(Exception):
+    """Control-flow signal raised by Wait / Human Approval nodes to checkpoint & pause a run (E5)."""
+
+    def __init__(self, wait_info: dict[str, Any]) -> None:
+        self.wait_info = wait_info
+        super().__init__(f"Execution paused ({wait_info.get('mode', 'wait')})")
 
 # --- S2: Strict AST-only safe arithmetic evaluator for AI Agent python_eval ---
 _SAFE_BINOPS = {
@@ -391,9 +400,42 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "icon": "⏳",
         "inputs": ["main"],
         "outputs": ["main"],
-        "description": "Pause execution for N seconds (max 30s locally).",
+        "description": "Pause in-memory for N seconds (max 30s). Use Wait / Resume for durable pauses.",
         "fields": [
             {"name": "seconds", "label": "Seconds", "kind": "number", "default": 1},
+        ],
+    },
+    {
+        "type": "wait_resume",
+        "label": "Wait / Resume",
+        "category": "Logic",
+        "color": "#818cf8",
+        "icon": "⏸",
+        "inputs": ["main"],
+        "outputs": ["main"],
+        "description": "Durable pause (survives restarts): wait for a duration, until a date, webhook callback, or form submission.",
+        "fields": [
+            {"name": "mode", "label": "Wait Mode", "kind": "select", "options": ["callback", "duration", "until_date", "form"], "default": "callback"},
+            {"name": "seconds", "label": "Wait seconds (duration mode)", "kind": "number", "default": 60},
+            {"name": "until_iso", "label": "Resume at ISO UTC datetime (until_date mode)", "kind": "text", "default": "{{ $date($now).plus(minutes=5).iso() }}"},
+            {"name": "title", "label": "Form title (form mode)", "kind": "text", "default": "Provide Additional Details"},
+            {"name": "summary", "label": "Instructions / summary", "kind": "textarea", "default": "Item: {{ $json }}"},
+            {"name": "form_fields", "label": "Form fields (comma-separated, form mode)", "kind": "text", "default": "comment,reference"},
+        ],
+    },
+    {
+        "type": "human_approval",
+        "label": "Human Approval",
+        "category": "Logic",
+        "color": "#f59e0b",
+        "icon": "✋",
+        "inputs": ["main"],
+        "outputs": ["approved", "rejected"],
+        "description": "Four-eyes sign-off: pauses with a one-time Approve/Reject link & comment, surviving restarts.",
+        "fields": [
+            {"name": "title", "label": "Approval Title", "kind": "text", "default": "Approval Required: {{ $json.invoice_id }}"},
+            {"name": "summary", "label": "Details shown to approver", "kind": "textarea", "default": "Vendor: {{ $json.vendor }} | Amount: {{ $json.amount }}"},
+            {"name": "approver_hint", "label": "Expected approver / role (optional)", "kind": "text", "default": "Finance Manager"},
         ],
     },
     # --- Data Transformation ---
@@ -681,6 +723,63 @@ async def execute_node(
         secs = min(max(float(cfg.get("seconds", 1)), 0.0), 30.0)
         await asyncio.sleep(secs)
         return {"main": items}
+
+    if ntype == "wait_resume":
+        mode = str(cfg.get("mode") or "callback")
+        token = py_secrets.token_urlsafe(16)
+        first_item = items[0] if items else {}
+        title = str(_res(cfg.get("title", "Waiting for Resume"), first_item, 0, "title"))
+        summary = str(_res(cfg.get("summary", ""), first_item, 0, "summary"))
+        form_fields = str(cfg.get("form_fields") or "comment")
+        resume_at: str | None = None
+        if mode == "duration":
+            secs = max(0.1, float(cfg.get("seconds") or 60))
+            dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=secs)
+            resume_at = dt.isoformat(timespec="seconds")
+        elif mode == "until_date":
+            raw_iso = str(_res(cfg.get("until_iso", ""), first_item, 0, "until_iso")).strip()
+            if not raw_iso:
+                raise ValueError("Wait (until_date) requires an ISO timestamp")
+            if raw_iso.endswith("Z"):
+                raw_iso = raw_iso[:-1] + "+00:00"
+            dt = datetime.datetime.fromisoformat(raw_iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            resume_at = dt.isoformat(timespec="seconds")
+        raise PauseExecution(
+            {
+                "token": token,
+                "node_type": "wait_resume",
+                "mode": mode,
+                "title": title,
+                "summary": summary,
+                "form_fields": form_fields,
+                "resume_at": resume_at,
+                "items": items,
+                "resume_url": f"/resume/{execution_id}/{token}",
+            }
+        )
+
+    if ntype == "human_approval":
+        token = py_secrets.token_urlsafe(16)
+        first_item = items[0] if items else {}
+        title = str(_res(cfg.get("title", "Approval Required"), first_item, 0, "title"))
+        summary = str(_res(cfg.get("summary", ""), first_item, 0, "summary"))
+        hint = str(_res(cfg.get("approver_hint", ""), first_item, 0, "approver_hint"))
+        raise PauseExecution(
+            {
+                "token": token,
+                "node_type": "human_approval",
+                "mode": "approval",
+                "title": title,
+                "summary": f"{summary} ({hint})" if hint else summary,
+                "form_fields": "approver,comment",
+                "resume_at": None,
+                "items": items,
+                "approve_url": f"/approve/{execution_id}/{token}",
+                "resume_url": f"/resume/{execution_id}/{token}",
+            }
+        )
 
     if ntype == "respond_webhook":
         status_code = max(100, min(int(cfg.get("status_code") or 200), 599))

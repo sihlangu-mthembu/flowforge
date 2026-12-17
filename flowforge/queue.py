@@ -7,7 +7,7 @@ import json
 from collections import defaultdict
 from typing import Any, Callable
 
-from flowforge.engine import run_workflow
+from flowforge.engine import maybe_trigger_error_workflow, run_workflow
 from flowforge.storage import Store
 
 
@@ -164,8 +164,10 @@ class JobQueue:
                 run_timeout_s=run_timeout_s,
             )
             saved = store.save_execution(rec)
-            jstatus = "completed" if saved["status"] == "success" else saved["status"]
+            jstatus = "completed" if saved["status"] in ("success", "waiting") else saved["status"]
             store.finish_job(job["id"], jstatus, saved.get("error"))
+            if saved["status"] == "error":
+                await maybe_trigger_error_workflow(store, wf, saved)
             done_fut = self.done_futures.get(ex_id)
             if done_fut and not done_fut.done():
                 done_fut.set_result(saved)

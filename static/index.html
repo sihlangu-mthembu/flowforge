@@ -189,16 +189,17 @@
 
   /* Bottom HUD */
   .canvas-hud {
-    position: absolute; bottom: 14px; left: 14px; right: 14px;
-    display: flex; align-items: center; justify-content: space-between;
-    pointer-events: none; gap: 10px;
+    position: absolute; bottom: 12px; left: 12px; right: 12px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    pointer-events: none; gap: 8px;
   }
   .hud-group {
     pointer-events: auto; display: flex; align-items: center; gap: 6px;
-    background: rgba(14, 21, 37, 0.9); backdrop-filter: blur(8px);
-    border: 1px solid var(--border); padding: 5px 9px; border-radius: 10px;
+    background: rgba(14, 21, 37, 0.92); backdrop-filter: blur(8px);
+    border: 1px solid var(--border); padding: 5px 8px; border-radius: 10px;
+    max-width: 100%;
   }
-  .status-pill { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .status-pill { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
   .status-pill b { color: var(--amber-lt); }
 
   /* Right Inspector */
@@ -558,7 +559,7 @@ function renderGraph() {
   const whHud = document.getElementById('webhook-hud');
   if (hasWebhook) {
     whHud.style.display = 'flex';
-    document.getElementById('webhook-url').textContent = `${location.origin}/webhook/${state.current.id}`;
+    document.getElementById('webhook-url').textContent = `/webhook/${state.current.id}`;
   } else {
     whHud.style.display = 'none';
   }
@@ -763,21 +764,21 @@ function fitView() {
     state.pan = { x: 20, y: 20 }; state.zoom = 0.92; applyTransform(); return;
   }
   const rect = stage.getBoundingClientRect();
-  const pad = 64;
+  const pad = 84;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const n of state.current.nodes) {
-    minX = Math.min(minX, n.x);
-    minY = Math.min(minY, n.y);
-    maxX = Math.max(maxX, n.x + 220);
-    maxY = Math.max(maxY, n.y + 100);
+    minX = Math.min(minX, n.x - 16);
+    minY = Math.min(minY, n.y - 16);
+    maxX = Math.max(maxX, n.x + 230);
+    maxY = Math.max(maxY, n.y + 120);
   }
-  const gw = Math.max(240, maxX - minX);
-  const gh = Math.max(120, maxY - minY);
-  const z = Math.max(0.45, Math.min(1.0, Math.min((rect.width - pad * 2) / gw, (rect.height - pad * 2 - 40) / gh)));
+  const gw = Math.max(260, maxX - minX);
+  const gh = Math.max(140, maxY - minY);
+  const z = Math.max(0.42, Math.min(0.95, Math.min((rect.width - pad * 2) / gw, (rect.height - pad * 2 - 56) / gh)));
   state.zoom = Math.round(z * 100) / 100;
   state.pan = {
     x: Math.round((rect.width - gw * state.zoom) / 2 - minX * state.zoom),
-    y: Math.round((rect.height - 30 - gh * state.zoom) / 2 - minY * state.zoom),
+    y: Math.round((rect.height - 52 - gh * state.zoom) / 2 - minY * state.zoom),
   };
   applyTransform();
 }

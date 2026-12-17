@@ -29,13 +29,18 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
 - **Retry from Failed Node & Error Workflow (E6):**
   - `↻ Retry from here` (`POST /api/executions/{id}/retry-from/{node_id}` or `/retry`) reuses saved upstream node outputs and re-executes only from the failed node onward against the current workflow version.
   - Workflows can configure an **Error Workflow** (`⚙` Workflow Settings -> `error_workflow_id`) that automatically fires on failure with the failed node, error, and execution ID.
-- **24 Nodes (22 Built-ins + 2 Drop-in Plugins):**
-  - *Triggers (3):* Manual Trigger, Live HTTP Webhook (POST-only default + HMAC/Bearer/Secret auth), Schedule Trigger (5-field Cron or interval)
-  - *Actions (8):* HTTP Request, AI / LLM, AI Agent (Tools), **Respond to Webhook**, Notify (Slack/Discord), SQLite Query, Python Code (subprocess), Local File I/O
-  - *Logic (7):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, **Wait / Resume**, **Human Approval**
-  - *Data (4):* Set Fields, Filter Items, Split Out, Merge
+- **Binary File Pipeline (E7):**
+  - Binary files are stored on disk under `data/binary/<execution_id>/` (referenced via `item.binary.data.{file_name, mime_type, size, ref}` and cleaned up automatically when execution history is pruned).
+  - Supports multipart file uploads on `/webhook/{id}`, binary HTTP downloads & uploads, **Extract from File** (PDF via `pdfplumber`, XLSX via `openpyxl`, DOCX via `python-docx`, CSV, JSON), **Convert to File** (CSV/XLSX/JSON/text), **Compress / Zip**, and inline preview/download links in the Studio Inspector (`/api/binary/{ref}`).
+- **Allowlisted CLI Tool Bridge (T1):**
+  - `Run Tool (Allowlist)` executes ONLY commands declared in `tools.toml` (no shell expansion, no arbitrary free-text commands) and routes items by the exit-code governance contract: **`0 -> ok`**, **`1 -> warn`**, **`2 -> blocked`**, other/timeout -> `error`.
+- **28 Nodes (26 Built-ins + 2 Drop-in Plugins):**
+  - *Triggers (3):* Manual Trigger, Live HTTP Webhook (POST-only default, multipart file upload, HMAC/Bearer/Secret auth), Schedule Trigger (5-field Cron or interval)
+  - *Actions (9):* HTTP Request (JSON & binary download/upload), AI / LLM, AI Agent (Tools), Respond to Webhook, Notify (Slack/Discord), SQLite Query, Python Code (subprocess), Read / Write File (JSON/text/binary), **Run Tool (Allowlist)**
+  - *Logic (7):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, Wait / Resume, Human Approval
+  - *Data (7):* Set Fields, Filter Items, Split Out, Merge, **Extract from File**, **Convert to File**, **Compress / Zip**
   - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build (hot-reload via `↻`)
-- **7 Seeded Starter Workflows:**
+- **9 Seeded Starter Workflows:**
   1. *Live USD/ZAR FX Alert Pipeline*
   2. *Webhook Invoice Triage Router*
   3. *Batch Orders → Split, Filter & SQLite*
@@ -43,6 +48,8 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   5. *Quote API — Expressions & Custom 201 Reply (E1/E4)*
   6. *Four-Eyes Payment Approval (E5)*
   7. *Error Alert Handler (E6)*
+  8. *PDF Upload → Extract Text & Export CSV (E7)*
+  9. *Governance: Data Quality → Mandate Check (T1)*
 
 ## Quickstart (Local Python)
 
@@ -78,7 +85,7 @@ docker compose up -d
 
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
-- **Not yet implemented (next roadmap milestones):** Binary file attachments (`E7`), Workflow version history & git export-all (`E8`), Run history filters & replay (`E9`), Run Tool allowlist bridge (`T1`), LiteLLM & checked extraction (`A1–A2`), MCP client/server (`A4`), and editor undo/redo/sticky notes (Phase 5).
+- **Not yet implemented (next roadmap milestones):** LiteLLM unified model layer & checked extraction (`A1–A2`), Workflow version history & git export-all (`E8`), Run history filters & replay (`E9`), Impact log (`T3`), MCP client/server (`A4`), and editor undo/redo/sticky notes (Phase 5).
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

@@ -23,12 +23,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import flowforge.nodes as ff_nodes
+from flowforge.binary import resolve_binary_ref, save_binary
 from flowforge.engine import TRIGGER_TYPES, maybe_trigger_error_workflow, run_single_node, run_workflow
 from flowforge.expressions import ExpressionError, resolve_value
 from flowforge.importer import import_n8n_workflow
 from flowforge.queue import JobQueue
 from flowforge.seed import seed_if_empty
 from flowforge.storage import DEFAULT_DB, Store
+from flowforge.tools import load_tools_allowlist
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 store = Store(Path(os.getenv("FLOWFORGE_DB", str(DEFAULT_DB))))
@@ -251,6 +253,24 @@ def health():
 @app.get("/api/nodes")
 def list_nodes():
     return {"nodes": ff_nodes.NODE_CATALOG}
+
+
+@app.get("/api/tools")
+def list_allowlisted_tools():
+    return {"tools": list(load_tools_allowlist().values())}
+
+
+@app.get("/api/binary/{ex_id}/{filename}")
+def get_binary_attachment(ex_id: str, filename: str, download: int = 0):
+    """E7: Serve binary execution attachments for preview or download."""
+    try:
+        path = resolve_binary_ref(f"{ex_id}/{filename}")
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{path.name}"'
+    return FileResponse(path, headers=headers)
 
 
 @app.post("/api/plugins/reload")
@@ -715,7 +735,9 @@ async def webhook_receiver(wf_id: str, request: Request):
                 headers={"Allow": ", ".join(sorted(allowed_set))},
             )
 
-    raw_bytes = await request.body()
+    ctype = (request.headers.get("content-type") or "").lower()
+    is_multipart = "multipart/form-data" in ctype
+    raw_bytes = b"" if is_multipart else await request.body()
     secrets = store.get_secrets_map()
 
     # Optional webhook HMAC-SHA256 / secret auth
@@ -725,11 +747,34 @@ async def webhook_receiver(wf_id: str, request: Request):
         if resolved_secret and not verify_webhook_auth(resolved_secret, request.headers, raw_bytes):
             raise HTTPException(status_code=401, detail="Invalid or missing webhook secret / HMAC-SHA256 signature")
 
-    try:
-        body = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
-    except Exception:
-        body = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else {}
-    payload: dict[str, Any] = body if isinstance(body, dict) else {"body": body}
+    pre_ex_id = f"ex_{uuid.uuid4().hex[:10]}"
+    if is_multipart:
+        form = await request.form()
+        payload: dict[str, Any] = {}
+        binaries: dict[str, Any] = {}
+        for field_key, val in form.multi_items():
+            if hasattr(val, "read") and hasattr(val, "filename"):
+                content = await val.read()
+                bmeta = save_binary(
+                    pre_ex_id,
+                    content,
+                    val.filename or f"{field_key}.bin",
+                    getattr(val, "content_type", None),
+                )
+                prop_name = "data" if "data" not in binaries else field_key
+                binaries[prop_name] = bmeta
+                if field_key != prop_name:
+                    binaries[field_key] = bmeta
+            else:
+                payload[field_key] = str(val)
+        if binaries:
+            payload["binary"] = binaries
+    else:
+        try:
+            body = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
+        except Exception:
+            body = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else {}
+        payload = body if isinstance(body, dict) else {"body": body}
     if request.query_params:
         payload = {**dict(request.query_params), **payload}
 
@@ -739,6 +784,7 @@ async def webhook_receiver(wf_id: str, request: Request):
         trigger_type="webhook",
         payload=payload,
         expect_webhook_response=has_responder,
+        execution_id=pre_ex_id,
     )
 
     if not has_responder or resp_fut is None:

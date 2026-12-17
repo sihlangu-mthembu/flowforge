@@ -13,6 +13,8 @@ from typing import Any, Iterator
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from flowforge.binary import cleanup_execution_binaries
+
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "data" / "flowforge.db"
 
 SCHEMA = """
@@ -446,6 +448,16 @@ class Store:
     def prune_executions(self, keep: int = 100) -> int:
         keep = max(0, int(keep))
         with self._conn() as conn:
+            stale_rows = conn.execute(
+                """
+                SELECT id FROM executions
+                WHERE id NOT IN (
+                    SELECT id FROM executions ORDER BY started_at DESC LIMIT ?
+                )
+                """,
+                (keep,),
+            ).fetchall()
+            stale_ids = [r["id"] for r in stale_rows]
             cur = conn.execute(
                 """
                 DELETE FROM executions
@@ -455,7 +467,10 @@ class Store:
                 """,
                 (keep,),
             )
-            return cur.rowcount
+            removed = cur.rowcount
+        if stale_ids:
+            cleanup_execution_binaries(stale_ids)
+        return removed
 
     @staticmethod
     def _row_to_execution(row: sqlite3.Row) -> dict[str, Any]:

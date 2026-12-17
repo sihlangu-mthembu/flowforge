@@ -4,4 +4,5 @@ __pycache__/
 data/*.db
 data/.vault.key
 data/workspace/
+data/binary/
 .env

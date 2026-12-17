@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import csv
 import datetime
+import io
 import json
 import math
 import operator
@@ -14,14 +16,17 @@ import secrets as py_secrets
 import sqlite3
 import sys
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
+from flowforge.binary import resolve_binary_ref, save_binary
 from flowforge.expressions import resolve_value
 from flowforge.plugins import load_plugins
+from flowforge.tools import execute_allowlisted_tool
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent / "data" / "workspace"
 
@@ -213,6 +218,8 @@ BUILTIN_NODES: list[dict[str, Any]] = [
             {"name": "credential", "label": "Credential name or ID (optional — auto-injects auth header)", "kind": "text", "default": ""},
             {"name": "headers", "label": "Headers (JSON)", "kind": "json", "default": "{}"},
             {"name": "body", "label": "JSON Body (optional)", "kind": "json", "default": ""},
+            {"name": "response_format", "label": "Response Format", "kind": "select", "options": ["auto", "binary"], "default": "auto"},
+            {"name": "upload_binary_property", "label": "Upload binary property (optional, e.g. data)", "kind": "text", "default": ""},
             {"name": "timeout", "label": "Timeout (s)", "kind": "number", "default": 15},
             {"name": "retries", "label": "Retries on failure (0-5)", "kind": "number", "default": 1},
         ],
@@ -319,17 +326,32 @@ BUILTIN_NODES: list[dict[str, Any]] = [
     },
     {
         "type": "file_io",
-        "label": "Local File I/O",
+        "label": "Read / Write File",
         "category": "Actions",
         "color": "#14b8a6",
         "icon": "📄",
         "inputs": ["main"],
         "outputs": ["main", "error"],
-        "description": "Read or write JSON/text files inside data/workspace/.",
+        "description": "Read or write JSON, text, or binary files inside data/workspace/.",
         "fields": [
-            {"name": "operation", "label": "Operation", "kind": "select", "options": ["write_json", "read_json", "append_line"], "default": "write_json"},
+            {"name": "operation", "label": "Operation", "kind": "select", "options": ["write_json", "read_json", "append_line", "read_binary", "write_binary"], "default": "write_json"},
             {"name": "filename", "label": "Filename (inside data/workspace)", "kind": "text", "default": "output.json"},
+            {"name": "binary_property", "label": "Binary property (for read_binary/write_binary)", "kind": "text", "default": "data"},
             {"name": "content", "label": "Line content (for append_line)", "kind": "text", "default": "{{ $now }} | {{ $json }}"},
+        ],
+    },
+    {
+        "type": "run_tool",
+        "label": "Run Tool (Allowlist)",
+        "category": "Actions",
+        "color": "#f59e0b",
+        "icon": "🛠",
+        "inputs": ["main"],
+        "outputs": ["ok", "warn", "blocked", "error"],
+        "description": "Execute an allowlisted CLI tool from tools.toml with 0=ok / 1=warn / 2=blocked routing.",
+        "fields": [
+            {"name": "tool_name", "label": "Allowlisted tool name (from tools.toml)", "kind": "text", "default": "data_quality_monitor"},
+            {"name": "timeout_s", "label": "Timeout override (seconds)", "kind": "number", "default": 30},
         ],
     },
     # --- Logic & Flow Control ---
@@ -493,6 +515,51 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "fields": [
             {"name": "mode", "label": "Mode", "kind": "select", "options": ["append", "dedupe_by_key"], "default": "append"},
             {"name": "dedupe_key", "label": "Dedupe key (when mode = dedupe_by_key)", "kind": "text", "default": "id"},
+        ],
+    },
+    {
+        "type": "extract_file",
+        "label": "Extract from File",
+        "category": "Data",
+        "color": "#2dd4bf",
+        "icon": "📑",
+        "inputs": ["main"],
+        "outputs": ["main", "error"],
+        "description": "Extract text or rows from binary attachments (PDF, XLSX, DOCX, CSV, JSON).",
+        "fields": [
+            {"name": "binary_property", "label": "Binary property name", "kind": "text", "default": "data"},
+            {"name": "format", "label": "Format", "kind": "select", "options": ["auto", "pdf", "xlsx", "docx", "csv", "json", "text"], "default": "auto"},
+        ],
+    },
+    {
+        "type": "convert_to_file",
+        "label": "Convert to File",
+        "category": "Data",
+        "color": "#34d399",
+        "icon": "💾",
+        "inputs": ["main"],
+        "outputs": ["main", "error"],
+        "description": "Convert JSON items into a downloadable binary file (CSV, XLSX, JSON, or text).",
+        "fields": [
+            {"name": "format", "label": "Output format", "kind": "select", "options": ["csv", "xlsx", "json", "text"], "default": "csv"},
+            {"name": "file_name", "label": "Output filename", "kind": "text", "default": "export.csv"},
+            {"name": "binary_property", "label": "Binary property name", "kind": "text", "default": "data"},
+            {"name": "text_field", "label": "Field to write (text format only)", "kind": "text", "default": "text"},
+        ],
+    },
+    {
+        "type": "compress_zip",
+        "label": "Compress / Zip",
+        "category": "Data",
+        "color": "#a78bfa",
+        "icon": "🗜",
+        "inputs": ["main"],
+        "outputs": ["main", "error"],
+        "description": "Zip binary attachments into an archive or unzip an archive into individual binary files.",
+        "fields": [
+            {"name": "operation", "label": "Operation", "kind": "select", "options": ["zip", "unzip"], "default": "zip"},
+            {"name": "file_name", "label": "Archive filename (zip mode)", "kind": "text", "default": "bundle.zip"},
+            {"name": "binary_property", "label": "Binary property name", "kind": "text", "default": "data"},
         ],
     },
 ]
@@ -814,6 +881,8 @@ async def execute_node(
         method = str(cfg.get("method", "GET")).upper()
         timeout = min(max(float(cfg.get("timeout", 15)), 1.0), 60.0)
         cred_ref = str(cfg.get("credential") or "").strip()
+        resp_fmt = str(cfg.get("response_format") or "auto")
+        upload_prop = str(cfg.get("upload_binary_property") or "").strip()
         out = []
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             for idx, item in enumerate(items):
@@ -822,20 +891,35 @@ async def execute_node(
                     raise ValueError("HTTP Request node requires a URL")
                 headers = _res(_parse_json_or(cfg.get("headers", "{}"), {}), item, idx, "headers")
                 headers = await _apply_credential_headers(cred_ref, headers, store)
-                raw_body = cfg.get("body", "")
-                json_body = None
-                if isinstance(raw_body, str) and raw_body.strip():
-                    json_body = _res(_parse_json_or(raw_body, {}), item, idx, "body")
-                elif isinstance(raw_body, (dict, list)):
-                    json_body = _res(raw_body, item, idx, "body")
-                resp = await client.request(method, url, headers=headers, json=json_body)
+                req_kwargs: dict[str, Any] = {"headers": headers}
+                if upload_prop:
+                    bmeta = (item.get("binary") or {}).get(upload_prop)
+                    if not bmeta or not bmeta.get("ref"):
+                        raise ValueError(f"Binary property '{upload_prop}' not found on item for upload")
+                    bpath = resolve_binary_ref(bmeta["ref"])
+                    req_kwargs["files"] = {
+                        "file": (bmeta.get("file_name", bpath.name), bpath.read_bytes(), bmeta.get("mime_type", "application/octet-stream"))
+                    }
+                else:
+                    raw_body = cfg.get("body", "")
+                    if isinstance(raw_body, str) and raw_body.strip():
+                        req_kwargs["json"] = _res(_parse_json_or(raw_body, {}), item, idx, "body")
+                    elif isinstance(raw_body, (dict, list)):
+                        req_kwargs["json"] = _res(raw_body, item, idx, "body")
+                resp = await client.request(method, url, **req_kwargs)
                 if resp.status_code >= 400:
                     raise httpx.HTTPStatusError(f"HTTP {resp.status_code} from {url}", request=resp.request, response=resp)
-                try:
-                    data = resp.json()
-                except ValueError:
-                    data = resp.text[:4000]
-                out.append({"status_code": resp.status_code, "ok": True, "url": str(resp.url), "data": data})
+                if resp_fmt == "binary":
+                    fname = Path(urlparse(str(resp.url)).path).name or "download.bin"
+                    ctype = (resp.headers.get("content-type") or "application/octet-stream").split(";")[0].strip()
+                    bmeta = save_binary(execution_id or "adhoc", resp.content, fname, ctype)
+                    out.append({"status_code": resp.status_code, "ok": True, "url": str(resp.url), "binary": {"data": bmeta}})
+                else:
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        data = resp.text[:4000]
+                    out.append({"status_code": resp.status_code, "ok": True, "url": str(resp.url), "data": data})
         return {"main": out}
 
     if ntype == "code_python":
@@ -850,7 +934,9 @@ async def execute_node(
 
     if ntype == "file_io":
         op = str(cfg.get("operation", "write_json"))
-        path = _safe_workspace_path(str(cfg.get("filename", "output.json")))
+        fname = str(_res(cfg.get("filename", "output.json"), items[0] if items else {}, 0, "filename"))
+        path = _safe_workspace_path(fname)
+        bprop = str(cfg.get("binary_property") or "data").strip()
         if op == "write_json":
             path.write_text(json.dumps(items, indent=2), encoding="utf-8")
             return {"main": [{"written": str(path), "count": len(items), "bytes": path.stat().st_size}]}
@@ -861,11 +947,25 @@ async def execute_node(
             out = data if isinstance(data, list) else [data]
             return {"main": [x if isinstance(x, dict) else {"value": x} for x in out]}
         if op == "append_line":
-            lines = [str(resolve_value(cfg.get("content", "{{ $json }}"), it, node_outputs, secrets)) for it in items]
+            lines = [str(_res(cfg.get("content", "{{ $json }}"), it, idx, "content")) for idx, it in enumerate(items)]
             with path.open("a", encoding="utf-8") as f:
                 for line in lines:
                     f.write(line + "\n")
             return {"main": [{"appended": str(path), "lines": len(lines)}]}
+        if op == "read_binary":
+            if not path.exists():
+                raise FileNotFoundError(f"Workspace file not found: {path.name}")
+            bmeta = save_binary(execution_id or "adhoc", path.read_bytes(), path.name)
+            return {"main": [{"file_name": bmeta["file_name"], "binary": {bprop: bmeta}}]}
+        if op == "write_binary":
+            first = items[0] if items else {}
+            bmeta = (first.get("binary") or {}).get(bprop)
+            if not bmeta or not bmeta.get("ref"):
+                raise ValueError(f"Binary property '{bprop}' not found on item")
+            src = resolve_binary_ref(bmeta["ref"])
+            raw = src.read_bytes()
+            path.write_bytes(raw)
+            return {"main": [{"written": str(path), "bytes": len(raw), "binary": {bprop: bmeta}}]}
         raise ValueError(f"Unknown file_io operation: {op}")
 
     if ntype == "ai_llm":
@@ -1061,5 +1161,163 @@ async def execute_node(
                 resp.raise_for_status()
                 out.append({**item, "notified": True, "channel": channel, "status_code": resp.status_code})
         return {"main": out}
+
+    if ntype == "run_tool":
+        tool_name = str(_res(cfg.get("tool_name", ""), items[0] if items else {}, 0, "tool_name")).strip()
+        if not tool_name:
+            raise ValueError("Run Tool requires an allowlisted tool_name from tools.toml")
+        timeout_ovr = cfg.get("timeout_s")
+        port, res_item = await execute_allowlisted_tool(
+            tool_name,
+            items,
+            timeout_override=float(timeout_ovr) if timeout_ovr else None,
+        )
+        return {port: [res_item]}
+
+    if ntype == "extract_file":
+        bprop = str(cfg.get("binary_property") or "data").strip()
+        fmt = str(cfg.get("format") or "auto").lower()
+        out = []
+        for item in items:
+            bmeta = (item.get("binary") or {}).get(bprop)
+            if not bmeta or not bmeta.get("ref"):
+                raise ValueError(f"Binary property '{bprop}' not found on item")
+            path = resolve_binary_ref(bmeta["ref"])
+            fname = bmeta.get("file_name") or path.name
+            eff_fmt = fmt
+            if eff_fmt == "auto":
+                ext = Path(fname).suffix.lower().lstrip(".")
+                eff_fmt = ext if ext in ("pdf", "xlsx", "docx", "csv", "json") else "text"
+
+            if eff_fmt == "csv":
+                text = path.read_text(encoding="utf-8-sig", errors="replace")
+                for row in csv.DictReader(io.StringIO(text)):
+                    out.append(dict(row))
+            elif eff_fmt == "json":
+                data = json.loads(path.read_text(encoding="utf-8"))
+                rows = data if isinstance(data, list) else [data]
+                out.extend(r if isinstance(r, dict) else {"value": r} for r in rows)
+            elif eff_fmt == "xlsx":
+                import openpyxl
+
+                wb = openpyxl.load_workbook(path, data_only=True)
+                try:
+                    ws = wb.active
+                    rows_iter = list(ws.iter_rows(values_only=True))
+                finally:
+                    wb.close()
+                if rows_iter:
+                    headers = [str(h if h is not None else f"col_{i}") for i, h in enumerate(rows_iter[0])]
+                    for r in rows_iter[1:]:
+                        if any(v is not None for v in r):
+                            out.append({headers[i]: (r[i] if i < len(r) else None) for i in range(len(headers))})
+            elif eff_fmt == "pdf":
+                import pdfplumber
+
+                pages: list[str] = []
+                with pdfplumber.open(path) as pdf:
+                    for page in pdf.pages:
+                        pages.append((page.extract_text() or "").strip())
+                out.append({
+                    "file_name": fname,
+                    "page_count": len(pages),
+                    "pages": pages,
+                    "text": "\n\n".join(p for p in pages if p),
+                    "binary": item.get("binary"),
+                })
+            elif eff_fmt == "docx":
+                import docx
+
+                doc = docx.Document(str(path))
+                paras = [p.text for p in doc.paragraphs if p.text.strip()]
+                tables = [[[cell.text.strip() for cell in row.cells] for row in t.rows] for t in doc.tables]
+                out.append({
+                    "file_name": fname,
+                    "paragraphs": paras,
+                    "tables": tables,
+                    "text": "\n".join(paras),
+                    "binary": item.get("binary"),
+                })
+            else:
+                out.append({"file_name": fname, "text": path.read_text(encoding="utf-8", errors="replace"), "binary": item.get("binary")})
+        return {"main": out}
+
+    if ntype == "convert_to_file":
+        fmt = str(cfg.get("format") or "csv").lower()
+        first = items[0] if items else {}
+        fname = str(_res(cfg.get("file_name", f"export.{fmt}"), first, 0, "file_name")).strip() or f"export.{fmt}"
+        bprop = str(cfg.get("binary_property") or "data").strip()
+        clean_rows = [{k: v for k, v in it.items() if k != "binary"} for it in items]
+
+        if fmt == "csv":
+            keys = list(dict.fromkeys(k for r in clean_rows for k in r.keys()))
+            buf = io.StringIO()
+            if keys:
+                writer = csv.DictWriter(buf, fieldnames=keys)
+                writer.writeheader()
+                for r in clean_rows:
+                    writer.writerow({k: (json.dumps(r.get(k)) if isinstance(r.get(k), (dict, list)) else r.get(k, "")) for k in keys})
+            raw_bytes = buf.getvalue().encode("utf-8")
+            mime = "text/csv"
+        elif fmt == "json":
+            raw_bytes = json.dumps(clean_rows, indent=2, default=str).encode("utf-8")
+            mime = "application/json"
+        elif fmt == "xlsx":
+            import openpyxl
+
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            keys = list(dict.fromkeys(k for r in clean_rows for k in r.keys()))
+            if keys:
+                ws.append(keys)
+                for r in clean_rows:
+                    ws.append([json.dumps(r.get(k)) if isinstance(r.get(k), (dict, list)) else r.get(k) for k in keys])
+            bio = io.BytesIO()
+            wb.save(bio)
+            raw_bytes = bio.getvalue()
+            mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        else:
+            tfield = str(cfg.get("text_field") or "text")
+            lines = [str(r.get(tfield, json.dumps(r))) for r in clean_rows]
+            raw_bytes = "\n".join(lines).encode("utf-8")
+            mime = "text/plain"
+
+        bmeta = save_binary(execution_id or "adhoc", raw_bytes, fname, mime)
+        return {"main": [{"file_name": bmeta["file_name"], "rows": len(clean_rows), "size": bmeta["size"], "binary": {bprop: bmeta}}]}
+
+    if ntype == "compress_zip":
+        op = str(cfg.get("operation") or "zip").lower()
+        bprop = str(cfg.get("binary_property") or "data").strip()
+        if op == "zip":
+            first = items[0] if items else {}
+            zname = str(_res(cfg.get("file_name", "bundle.zip"), first, 0, "file_name")).strip() or "bundle.zip"
+            bio = io.BytesIO()
+            added: list[str] = []
+            with zipfile.ZipFile(bio, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for it in items:
+                    bmeta = (it.get("binary") or {}).get(bprop)
+                    if bmeta and bmeta.get("ref"):
+                        src = resolve_binary_ref(bmeta["ref"])
+                        arcname = bmeta.get("file_name") or src.name
+                        zf.write(src, arcname=arcname)
+                        added.append(arcname)
+            bmeta_out = save_binary(execution_id or "adhoc", bio.getvalue(), zname, "application/zip")
+            return {"main": [{"file_name": bmeta_out["file_name"], "files": added, "count": len(added), "binary": {bprop: bmeta_out}}]}
+
+        if op == "unzip":
+            out = []
+            for it in items:
+                bmeta = (it.get("binary") or {}).get(bprop)
+                if not bmeta or not bmeta.get("ref"):
+                    raise ValueError(f"Binary property '{bprop}' not found for unzip")
+                src = resolve_binary_ref(bmeta["ref"])
+                with zipfile.ZipFile(src, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        extracted = save_binary(execution_id or "adhoc", zf.read(info), Path(info.filename).name)
+                        out.append({"file_name": extracted["file_name"], "size": extracted["size"], "binary": {bprop: extracted}})
+            return {"main": out}
+        raise ValueError(f"Unknown compress_zip operation: {op}")
 
     raise ValueError(f"Unknown node type: {ntype}")

@@ -435,3 +435,122 @@ def seed_if_empty(store: Store) -> None:
             ],
         }
     )
+
+    store.save_workflow(
+        {
+            "id": "wf_pdf_to_csv",
+            "name": "PDF Upload → Extract Text & Export CSV (E7)",
+            "description": "Accepts a multipart PDF file upload at POST /webhook/wf_pdf_to_csv, extracts its text via pdfplumber, and converts it into a downloadable CSV attachment.",
+            "active": True,
+            "nodes": [
+                {
+                    "id": "pf1",
+                    "type": "webhook_trigger",
+                    "name": "PDF Upload Webhook",
+                    "x": 60,
+                    "y": 190,
+                    "config": {
+                        "allowed_methods": "POST",
+                        "sample_payload": '{"note": "Send multipart/form-data with a PDF file to /webhook/wf_pdf_to_csv"}',
+                    },
+                },
+                {
+                    "id": "pf2",
+                    "type": "extract_file",
+                    "name": "Extract PDF Text",
+                    "x": 350,
+                    "y": 190,
+                    "config": {"binary_property": "data", "format": "pdf"},
+                },
+                {
+                    "id": "pf3",
+                    "type": "set_fields",
+                    "name": "Build Summary Row",
+                    "x": 640,
+                    "y": 190,
+                    "config": {
+                        "fields": '{"file_name": "{{ $json.file_name }}", "page_count": "{{ $json.page_count }}", "extracted_text": "{{ $json.text }}", "processed_at": "{{ $now }}"}',
+                        "keep_existing": False,
+                    },
+                },
+                {
+                    "id": "pf4",
+                    "type": "convert_to_file",
+                    "name": "Export Summary CSV",
+                    "x": 930,
+                    "y": 190,
+                    "config": {"format": "csv", "file_name": "extracted_pdf.csv", "binary_property": "data"},
+                },
+            ],
+            "edges": [
+                {"id": "pfe1", "source": "pf1", "sourceHandle": "main", "target": "pf2", "targetHandle": "main"},
+                {"id": "pfe2", "source": "pf2", "sourceHandle": "main", "target": "pf3", "targetHandle": "main"},
+                {"id": "pfe3", "source": "pf3", "sourceHandle": "main", "target": "pf4", "targetHandle": "main"},
+            ],
+        }
+    )
+
+    store.save_workflow(
+        {
+            "id": "wf_tool_governance",
+            "name": "Governance: Data Quality → Mandate Check (T1)",
+            "description": "Runs allowlisted CLI tools from tools.toml using the 0=ok / 1=warn / 2=blocked exit-code contract, routing mandate breaches to escalation.",
+            "active": False,
+            "nodes": [
+                {
+                    "id": "tg1",
+                    "type": "manual_trigger",
+                    "name": "Portfolio Snapshot",
+                    "x": 50,
+                    "y": 190,
+                    "config": {
+                        "payload": '{"fund": "Balanced Growth Fund", "nav": 124500000, "max_single_issuer_pct": 12.4, "mandate_cap_pct": 10.0}'
+                    },
+                },
+                {
+                    "id": "tg2",
+                    "type": "run_tool",
+                    "name": "Data Quality Monitor",
+                    "x": 340,
+                    "y": 190,
+                    "config": {"tool_name": "data_quality_monitor", "timeout_s": 30},
+                },
+                {
+                    "id": "tg3",
+                    "type": "run_tool",
+                    "name": "Mandate Check",
+                    "x": 650,
+                    "y": 190,
+                    "config": {"tool_name": "mandate_check", "timeout_s": 30},
+                },
+                {
+                    "id": "tg4",
+                    "type": "set_fields",
+                    "name": "Escalate Mandate Breach",
+                    "x": 960,
+                    "y": 295,
+                    "config": {
+                        "fields": '{"alert_channel": "teams_compliance", "action": "BLOCKED", "message": "Mandate breach in {{ $json.fund }}: {{ $json.breach_reason }}"}',
+                        "keep_existing": True,
+                    },
+                },
+                {
+                    "id": "tg5",
+                    "type": "set_fields",
+                    "name": "Approve Client Pack",
+                    "x": 960,
+                    "y": 85,
+                    "config": {
+                        "fields": '{"action": "SEND_PACK", "message": "All governance checks passed for {{ $json.fund }}"}',
+                        "keep_existing": True,
+                    },
+                },
+            ],
+            "edges": [
+                {"id": "tge1", "source": "tg1", "sourceHandle": "main", "target": "tg2", "targetHandle": "main"},
+                {"id": "tge2", "source": "tg2", "sourceHandle": "ok", "target": "tg3", "targetHandle": "main"},
+                {"id": "tge3", "source": "tg3", "sourceHandle": "ok", "target": "tg5", "targetHandle": "main"},
+                {"id": "tge4", "source": "tg3", "sourceHandle": "blocked", "target": "tg4", "targetHandle": "main"},
+            ],
+        }
+    )

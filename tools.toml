@@ -1,0 +1,19 @@
+# FlowForge Allowlisted CLI Tools (T1)
+# Security boundary: Run Tool ONLY executes commands declared here (no shell expansion).
+# Exit-code contract: 0 = ok, 1 = warn, 2 = blocked, other = error.
+
+[tools.data_quality_monitor]
+description = "Checks portfolio/operations records for missing required fields or negative values (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/sample_tools/data_quality_monitor.py", "--input", "{input_json}", "--output", "{output_json}"]
+cwd = "."
+timeout_s = 30
+output_format = "json"
+side_effects = false
+
+[tools.mandate_check]
+description = "Checks portfolio weight limits against investment mandate caps (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/sample_tools/mandate_check.py", "--input", "{input_json}", "--output", "{output_json}"]
+cwd = "."
+timeout_s = 30
+output_format = "json"
+side_effects = false

@@ -60,9 +60,10 @@ class JobQueue:
         payload: dict[str, Any] | None = None,
         *,
         expect_webhook_response: bool = False,
+        execution_id: str | None = None,
     ) -> tuple[str, asyncio.Future[Any] | None]:
         store = self._get_store()
-        enq = store.enqueue_job(wf["id"], wf.get("name", "Untitled"), trigger_type, payload)
+        enq = store.enqueue_job(wf["id"], wf.get("name", "Untitled"), trigger_type, payload, execution_id=execution_id)
         ex_id = enq["execution_id"]
         loop = asyncio.get_running_loop()
         done_fut: asyncio.Future[Any] = loop.create_future()

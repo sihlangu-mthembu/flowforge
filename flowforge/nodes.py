@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from flowforge.agent import execute_ai_agent_node
 from flowforge.binary import resolve_binary_ref, save_binary
 from flowforge.expressions import resolve_value
 from flowforge.extract import verify_extraction
@@ -30,6 +31,7 @@ from flowforge.guardrails import GUARDRAILS_NODE_SPEC, execute_guardrails_node
 from flowforge.integrations import INTEGRATION_NODE_SPECS, INTEGRATION_TYPES, execute_integration_node
 from flowforge.llm import call_llm_unified
 from flowforge.plugins import load_plugins
+from flowforge.rag import RAG_NODE_SPECS, RAG_TYPES, execute_rag_node
 from flowforge.tools import execute_allowlisted_tool, load_tools_allowlist
 from flowforge.transforms import TRANSFORM_NODE_SPECS, TRANSFORM_TYPES, execute_transform_node
 
@@ -253,20 +255,28 @@ BUILTIN_NODES: list[dict[str, Any]] = [
     },
     {
         "type": "ai_agent",
-        "label": "AI Agent (Tools)",
+        "label": "AI Agent (Tools + Memory)",
         "category": "Actions",
         "color": "#c084fc",
         "icon": "🤖",
         "inputs": ["main"],
-        "outputs": ["main", "error"],
-        "description": "Autonomous tool-calling agent (http_get, safe AST python_eval, now) with step budget & cost telemetry.",
+        "outputs": ["main", "approval_required", "error"],
+        "description": "Native function-calling agent with SQLite session memory, sub-workflow & MCP tools, cost budgets, and human-approval gating for side effects.",
         "fields": [
             {"name": "provider", "label": "Provider", "kind": "select", "options": LLM_PROVIDERS, "default": "ollama"},
             {"name": "model", "label": "Model", "kind": "text", "default": "llama3.2"},
             {"name": "api_key", "label": "API Key (blank for Ollama; or {{ $secret.KEY }})", "kind": "text", "default": ""},
             {"name": "base_url", "label": "Base URL (optional)", "kind": "text", "default": ""},
+            {"name": "system_prompt", "label": "System prompt", "kind": "textarea", "default": "You are a FlowForge AI Agent. Use function tools when needed and return a clear final answer."},
             {"name": "goal", "label": "Agent objective (supports {{ $json... }})", "kind": "textarea", "default": "Analyze this payload and return a concise JSON decision: {{ $json }}"},
-            {"name": "max_steps", "label": "Max tool steps (1-6)", "kind": "number", "default": 4},
+            {"name": "session_id", "label": "SQLite Memory session_id (blank = stateless)", "kind": "text", "default": ""},
+            {"name": "memory_window", "label": "Memory window (prior turns)", "kind": "number", "default": 10},
+            {"name": "workflow_tools", "label": "Sub-workflow tools JSON ([{name, workflow_id, description, side_effects}])", "kind": "json", "default": "[]"},
+            {"name": "mcp_server_url", "label": "Optional MCP server URL to expose tools", "kind": "text", "default": ""},
+            {"name": "max_steps", "label": "Max tool steps (1-10)", "kind": "number", "default": 5},
+            {"name": "max_cost_usd", "label": "Cost budget cap (USD)", "kind": "number", "default": 0.5},
+            {"name": "require_approval_for_side_effects", "label": "Gate side-effect tools behind Human Approval", "kind": "boolean", "default": True},
+            {"name": "side_effect_gate_mode", "label": "Side-effect gate mode", "kind": "select", "options": ["pause", "route"], "default": "pause"},
             {"name": "allowed_domains", "label": "http_get allowed domains (comma-separated, blank = any)", "kind": "text", "default": ""},
         ],
     },
@@ -609,14 +619,18 @@ BUILTIN_NODES: list[dict[str, Any]] = [
 ]
 
 _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
-NODE_CATALOG: list[dict[str, Any]] = BUILTIN_NODES + [GUARDRAILS_NODE_SPEC] + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+NODE_CATALOG: list[dict[str, Any]] = (
+    BUILTIN_NODES + [GUARDRAILS_NODE_SPEC] + RAG_NODE_SPECS + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+)
 NODE_BY_TYPE: dict[str, dict[str, Any]] = {n["type"]: n for n in NODE_CATALOG}
 
 
 def reload_plugins() -> list[dict[str, Any]]:
     global _PLUGIN_SPECS, _PLUGIN_HANDLERS, NODE_CATALOG, NODE_BY_TYPE
     _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
-    NODE_CATALOG = BUILTIN_NODES + [GUARDRAILS_NODE_SPEC] + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+    NODE_CATALOG = (
+        BUILTIN_NODES + [GUARDRAILS_NODE_SPEC] + RAG_NODE_SPECS + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+    )
     NODE_BY_TYPE = {n["type"]: n for n in NODE_CATALOG}
     return NODE_CATALOG
 
@@ -855,9 +869,14 @@ async def execute_node(
             node, items, node_outputs, secrets, workflow=workflow, execution_id=execution_id
         )
 
+    if ntype in RAG_TYPES:
+        return await execute_rag_node(
+            node, items, node_outputs, secrets, store=store, workflow=workflow, execution_id=execution_id
+        )
+
     if ntype in INTEGRATION_TYPES:
         return await execute_integration_node(
-            node, items, node_outputs, secrets, store=store, workflow=workflow, execution_id=execution_id
+            node, items, node_outputs, secrets, store=store, workflow=workflow, execution_id=execution_id, simulate=simulate
         )
 
     if ntype == "manual_trigger":
@@ -1136,71 +1155,19 @@ async def execute_node(
         return {"main": out}
 
     if ntype == "ai_agent":
-        provider = str(cfg.get("provider", "ollama"))
-        model = str(cfg.get("model", "llama3.2")).strip()
-        base_url = str(cfg.get("base_url", ""))
-        max_steps = max(1, min(int(cfg.get("max_steps") or 4), 6))
-        raw_domains = str(cfg.get("allowed_domains") or "").strip()
-        allowed_domains = {d.strip().lower() for d in raw_domains.split(",") if d.strip()} if raw_domains else set()
-        agent_sys = (
-            "You are an autonomous FlowForge agent. You may call tools by responding ONLY with JSON: "
-            '{"tool": "http_get", "url": "https://..."} or {"tool": "python_eval", "expr": "2*(3+4)"} or {"tool": "now"}. '
-            'When finished, respond ONLY with JSON: {"final": <your answer string or JSON object>}.'
+        return await execute_ai_agent_node(
+            node,
+            items,
+            node_outputs,
+            secrets,
+            safe_eval_arithmetic=safe_eval_arithmetic,
+            pause_exc_cls=PauseExecution,
+            store=store,
+            depth=depth,
+            workflow=workflow,
+            execution_id=execution_id,
+            simulate=simulate,
         )
-        out = []
-        for idx, item in enumerate(items):
-            api_key = str(_res(cfg.get("api_key", ""), item, idx, "api_key")).strip()
-            goal = str(_res(cfg.get("goal", ""), item, idx, "goal"))
-            transcript = [f"Objective: {goal}"]
-            tool_log: list[dict[str, Any]] = []
-            final_ans: Any = None
-            tot_usage = {"provider": provider, "model": model, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": 0.0, "latency_ms": 0.0}
-            for step in range(max_steps):
-                r_llm = await call_llm_unified(
-                    provider=provider,
-                    model=model,
-                    user_prompt="\n\n".join(transcript),
-                    system_prompt=agent_sys,
-                    api_key=api_key,
-                    base_url=base_url,
-                )
-                u = r_llm["usage"]
-                tot_usage["prompt_tokens"] += u["prompt_tokens"]
-                tot_usage["completion_tokens"] += u["completion_tokens"]
-                tot_usage["total_tokens"] += u["total_tokens"]
-                tot_usage["cost_usd"] = round(tot_usage["cost_usd"] + u["cost_usd"], 6)
-                tot_usage["latency_ms"] = round(tot_usage["latency_ms"] + u["latency_ms"], 1)
-                reply = r_llm["text"]
-                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", reply.strip(), flags=re.I)
-                try:
-                    parsed = json.loads(cleaned)
-                except ValueError:
-                    final_ans = reply
-                    break
-                if "final" in parsed:
-                    final_ans = parsed["final"]
-                    break
-                tname = parsed.get("tool")
-                if tname == "now":
-                    obs = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-                elif tname == "python_eval":
-                    obs = str(safe_eval_arithmetic(str(parsed.get("expr", ""))))
-                elif tname == "http_get" and parsed.get("url"):
-                    u_str = str(parsed["url"])
-                    if allowed_domains:
-                        host = (urlparse(u_str).hostname or "").lower()
-                        if host not in allowed_domains:
-                            raise ValueError(f"http_get blocked: host '{host}' not in allowed_domains")
-                    async with httpx.AsyncClient(timeout=15.0) as client:
-                        r = await client.get(u_str)
-                        obs = r.text[:1500]
-                else:
-                    final_ans = parsed
-                    break
-                tool_log.append({"step": step + 1, "tool": tname, "observation": obs[:400]})
-                transcript.append(f"Assistant called {tname}. Observation: {obs}")
-            out.append({**item, "agent_output": final_ans, "agent_steps": tool_log, "llm_model": model, "llm_usage": tot_usage})
-        return {"main": out}
 
     if ntype == "structured_extract":
         provider = str(cfg.get("provider", "ollama"))

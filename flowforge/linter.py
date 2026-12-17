@@ -14,9 +14,9 @@ _SECRET_LEAK_PATTERNS = [
     (re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{20,}\b"), "Hardcoded Bearer token in plain config"),
 ]
 
-_EXTERNAL_SEND_NODES = {"notify_webhook", "smtp_send"}
-_EXTERNAL_CALL_NODES = {"http_request", "notify_webhook", "smtp_send"}
-_AI_NODES = {"ai_llm", "ai_agent", "structured_extract"}
+_EXTERNAL_SEND_NODES = {"notify_webhook", "smtp_send", "ms_graph", "google_workspace"}
+_EXTERNAL_CALL_NODES = {"http_request", "notify_webhook", "smtp_send", "ms_graph", "google_workspace", "sftp_transfer"}
+_AI_NODES = {"ai_llm", "ai_agent", "structured_extract", "rag_answer"}
 
 
 def _ancestors(node_id: str, edges: list[dict[str, Any]]) -> set[str]:

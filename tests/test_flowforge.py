@@ -248,23 +248,30 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
             seed_if_empty(server.store)
             try:
                 with TestClient(server.app) as client:
-                    # 46 built-ins + 2 drop-in plugins = 48 nodes
+                    # 54 built-ins + 2 drop-in plugins = 56 nodes
                     r = client.get("/api/nodes")
                     self.assertEqual(r.status_code, 200)
                     nodes = r.json()["nodes"]
-                    self.assertEqual(len(nodes), 48)
-                    self.assertIn("guardrails", {n["type"] for n in nodes})
-                    self.assertIn("mcp_client", {n["type"] for n in nodes})
-                    self.assertIn("structured_extract", {n["type"] for n in nodes})
-                    self.assertIn("compare_datasets", {n["type"] for n in nodes})
-                    self.assertIn("smtp_send", {n["type"] for n in nodes})
-                    self.assertIn("db_query", {n["type"] for n in nodes})
-                    self.assertIn("plugin_csv", {n["type"] for n in nodes})
-                    self.assertIn("plugin_rss_feed", {n["type"] for n in nodes})
+                    self.assertEqual(len(nodes), 56)
+                    node_types = {n["type"] for n in nodes}
+                    self.assertIn("guardrails", node_types)
+                    self.assertIn("mcp_client", node_types)
+                    self.assertIn("structured_extract", node_types)
+                    self.assertIn("rag_chunker", node_types)
+                    self.assertIn("rag_answer", node_types)
+                    self.assertIn("ms_graph", node_types)
+                    self.assertIn("google_workspace", node_types)
+                    self.assertIn("sftp_transfer", node_types)
+                    self.assertIn("folder_watcher", node_types)
+                    self.assertIn("compare_datasets", node_types)
+                    self.assertIn("smtp_send", node_types)
+                    self.assertIn("db_query", node_types)
+                    self.assertIn("plugin_csv", node_types)
+                    self.assertIn("plugin_rss_feed", node_types)
 
                     # Health + Plugin hot-reload
-                    self.assertEqual(client.get("/api/health").json()["nodes"], 48)
-                    self.assertEqual(client.post("/api/plugins/reload").json()["count"], 48)
+                    self.assertEqual(client.get("/api/health").json()["nodes"], 56)
+                    self.assertEqual(client.post("/api/plugins/reload").json()["count"], 56)
 
                     # Typed Credentials CRUD + Header Injection (Bearer, Basic, API Key)
                     c1 = client.post("/api/credentials", json={"name": "Stripe", "kind": "bearer", "data": {"token": "tok_live_999"}})

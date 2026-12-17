@@ -151,6 +151,34 @@ CREATE TABLE IF NOT EXISTS credentials (
     data_enc   TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS agent_memory (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    role       TEXT NOT NULL,
+    content    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_mem_sess ON agent_memory (session_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS rag_chunks (
+    id          TEXT PRIMARY KEY,
+    collection  TEXT NOT NULL,
+    doc_name    TEXT NOT NULL DEFAULT '',
+    page        INTEGER NOT NULL DEFAULT 1,
+    heading     TEXT NOT NULL DEFAULT '',
+    text        TEXT NOT NULL,
+    vector_json TEXT NOT NULL,
+    meta_json   TEXT NOT NULL DEFAULT '{}',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rag_col ON rag_chunks (collection);
+
+CREATE TABLE IF NOT EXISTS poll_state (
+    key        TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -1002,3 +1030,93 @@ class Store:
         with self._conn() as conn:
             cur = conn.execute("DELETE FROM credentials WHERE id = ?", (cid,))
             return cur.rowcount > 0
+
+    # --- A3: Agent Conversation Memory (SQLite keyed by session_id) ---
+    def append_agent_memory(self, session_id: str, role: str, content: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO agent_memory (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                (session_id.strip(), role.strip(), str(content), _now()),
+            )
+
+    def get_agent_memory(self, session_id: str, window: int = 10) -> list[dict[str, str]]:
+        lim = max(1, min(int(window or 10), 100))
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT role, content, created_at FROM agent_memory WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                (session_id.strip(), lim),
+            ).fetchall()
+        rows = list(reversed(rows))
+        return [{"role": r["role"], "content": r["content"], "created_at": r["created_at"]} for r in rows]
+
+    def clear_agent_memory(self, session_id: str) -> int:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM agent_memory WHERE session_id = ?", (session_id.strip(),))
+            return cur.rowcount
+
+    # --- A5: Local Vector Store (SQLite rag_chunks) ---
+    def upsert_rag_chunks(self, collection: str, chunks: list[dict[str, Any]]) -> int:
+        now = _now()
+        col = collection.strip() or "default"
+        with self._conn() as conn:
+            for ch in chunks:
+                cid = str(ch.get("chunk_id") or ch.get("id") or f"chk_{uuid.uuid4().hex[:8]}")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO rag_chunks
+                      (id, collection, doc_name, page, heading, text, vector_json, meta_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cid,
+                        col,
+                        str(ch.get("doc_name") or ""),
+                        int(ch.get("page") or 1),
+                        str(ch.get("heading") or ""),
+                        str(ch.get("text") or ""),
+                        json.dumps(ch.get("vector") or []),
+                        json.dumps(ch.get("meta") or {}),
+                        now,
+                    ),
+                )
+        return len(chunks)
+
+    def list_rag_chunks(self, collection: str) -> list[dict[str, Any]]:
+        col = collection.strip() or "default"
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM rag_chunks WHERE collection = ? ORDER BY id ASC",
+                (col,),
+            ).fetchall()
+        return [
+            {
+                "chunk_id": r["id"],
+                "collection": r["collection"],
+                "doc_name": r["doc_name"],
+                "page": r["page"],
+                "heading": r["heading"],
+                "text": r["text"],
+                "vector": json.loads(r["vector_json"]),
+                "meta": json.loads(r["meta_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def delete_rag_collection(self, collection: str) -> int:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM rag_chunks WHERE collection = ?", (collection.strip() or "default",))
+            return cur.rowcount
+
+    # --- B3: Polling / Folder Watcher Persistent State ---
+    def get_poll_state(self, key: str) -> dict[str, Any]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT state_json FROM poll_state WHERE key = ?", (key,)).fetchone()
+            return json.loads(row["state_json"]) if row else {}
+
+    def set_poll_state(self, key: str, state: dict[str, Any]) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO poll_state (key, state_json, updated_at) VALUES (?, ?, ?)",
+                (key, json.dumps(state), _now()),
+            )

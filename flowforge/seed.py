@@ -745,3 +745,89 @@ def seed_if_empty(store: Store) -> None:
             ],
         }
     )
+
+    store.save_workflow(
+        {
+            "id": "wf_rag_policy_qa",
+            "name": "Local Hybrid RAG: Policy Q&A + Citation Gate (A5)",
+            "description": "Chunks a multi-page policy document by headings, indexes into SQLite, runs hybrid BM25 + vector search, and verifies every [cite:chunk_id] & verbatim quote before routing to auto or review.",
+            "active": False,
+            "settings": {"minutes_saved_per_run": 15},
+            "nodes": [
+                {
+                    "id": "rg1",
+                    "type": "manual_trigger",
+                    "name": "Policy Document & Query",
+                    "x": 50,
+                    "y": 195,
+                    "config": {
+                        "payload": '{"file_name": "mandate_policy.md", "query": "What is the single issuer exposure limit?", "pages": ["# Investment Mandate\\nThe Balanced Fund restricts single issuer exposure to 10% of total NAV across listed equity and corporate debt.", "# Liquidity Rules\\nAt least 5% of portfolio NAV must remain in overnight money-market instruments settled T+1."]}'
+                    },
+                },
+                {
+                    "id": "rg2",
+                    "type": "rag_chunker",
+                    "name": "Heading Chunker",
+                    "x": 310,
+                    "y": 195,
+                    "config": {"chunk_size": 400, "chunk_overlap": 50},
+                },
+                {
+                    "id": "rg3",
+                    "type": "rag_index",
+                    "name": "Index SQLite Store",
+                    "x": 570,
+                    "y": 195,
+                    "config": {"collection": "demo_policy", "embedding_provider": "local_hash", "clear_existing": True},
+                },
+                {
+                    "id": "rg4",
+                    "type": "rag_retrieve",
+                    "name": "Hybrid BM25+Vector",
+                    "x": 830,
+                    "y": 195,
+                    "config": {
+                        "collection": "demo_policy",
+                        "query": "{{ $node['Policy Document & Query'].first().query }}",
+                        "top_k": 2,
+                        "alpha": 0.5,
+                    },
+                },
+                {
+                    "id": "rg5",
+                    "type": "rag_answer",
+                    "name": "Cited Answer Gate",
+                    "x": 1090,
+                    "y": 195,
+                    "config": {
+                        "query": "{{ $json.query }}",
+                        "pre_generated_answer": 'Per policy [cite:mandate_policy_md_p1_c1], "The Balanced Fund restricts single issuer exposure to 10% of total NAV across listed equity and corporate debt."',
+                    },
+                },
+                {
+                    "id": "rg6",
+                    "type": "set_fields",
+                    "name": "Auto-Publish Answer",
+                    "x": 1360,
+                    "y": 105,
+                    "config": {"fields": '{"status": "VERIFIED_CITATIONS"}', "keep_existing": True},
+                },
+                {
+                    "id": "rg7",
+                    "type": "set_fields",
+                    "name": "Escalate Citation Review",
+                    "x": 1360,
+                    "y": 290,
+                    "config": {"fields": '{"status": "CITATION_REVIEW_REQUIRED"}', "keep_existing": True},
+                },
+            ],
+            "edges": [
+                {"id": "rge1", "source": "rg1", "sourceHandle": "main", "target": "rg2", "targetHandle": "main"},
+                {"id": "rge2", "source": "rg2", "sourceHandle": "main", "target": "rg3", "targetHandle": "main"},
+                {"id": "rge3", "source": "rg3", "sourceHandle": "main", "target": "rg4", "targetHandle": "main"},
+                {"id": "rge4", "source": "rg4", "sourceHandle": "main", "target": "rg5", "targetHandle": "main"},
+                {"id": "rge5", "source": "rg5", "sourceHandle": "auto", "target": "rg6", "targetHandle": "main"},
+                {"id": "rge6", "source": "rg5", "sourceHandle": "review", "target": "rg7", "targetHandle": "main"},
+            ],
+        }
+    )

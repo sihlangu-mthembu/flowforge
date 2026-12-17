@@ -52,18 +52,26 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   - **🔐 Tamper-Evident Audit Hash Chain:** Every persisted execution is SHA-256 hash-chained from `GENESIS`; `cli.py verify` / `GET /api/audit/verify` proves no historical execution or approval was altered.
   - **🔍 Workflow Linter (`cli.py lint` / `GET /api/workflows/{id}/lint`):** Flags hardcoded secrets, pinned demo data in active workflows, unapproved AI external sends, missing error handling, and disallowed HTTP hosts.
   - **🐍 Export to Standalone Python (`cli.py export-python` / `GET /api/workflows/{id}/export-python`):** Generates a clean, zero-FlowForge-dependency `asyncio` Python script runnable in cron, Lambda, or Step Functions.
-- **OpenAPI 3 Auto-Node Generator (B1), 50+ Node n8n Importer (B5), Workflow Evals (A7) & NL Drafter (A8):**
+- **Function-Calling AI Agent with SQLite Memory & Side-Effect Gating (A3):**
+  - Native tool/function calling across Ollama, OpenAI, Anthropic, Gemini, and Azure OpenAI (no brittle ReAct text parsing).
+  - Supports built-in safe tools (`python_eval`, `http_get`, `now`), **any FlowForge sub-workflow attached as a tool**, and **auto-discovered MCP server tools**.
+  - Persistent SQLite conversation memory keyed by `session_id` (configurable window), step + USD cost budgets, and automatic **Human Approval gating** (pause or route to `approval_required`) whenever the agent invokes a tool with `side_effects: true` (or simulated cleanly in Simulate Mode).
+- **Local Hybrid RAG + Verified Citations (A5):**
+  - `RAG Document Chunker` (heading-aware + PDF page tracking), `RAG Vector Store Index` (SQLite `rag_chunks` with zero-download `local_hash`, `ollama`, or optional `sentence-transformers` `BAAI/bge-small-en-v1.5`), `RAG Hybrid Retriever` (BM25 + dense vector cosine fusion), and `RAG Answer (Cited + Checked)` which deterministically verifies every `[cite:chunk_id]` and quoted passage against retrieved chunks before routing to **`auto`** or **`review`**.
+- **Enterprise Connectors (B3):**
+  - `Microsoft Graph (M365)` (Outlook mail, Teams channel posts, OneDrive list/upload, Excel Online append), `Google Workspace` (Gmail, Drive, Sheets read/append, Calendar), `SFTP / FTP File Transfer` (`sftp`, `ftp`/`ftps`, `local_mirror`), and stateful `Folder Watcher` (SQLite `poll_state` remembers seen files and attaches new/changed files as binary refs) — all OAuth2-ready and Simulate-Mode safe.
+- **OpenAPI 3 Auto-Node Generator (B1), 65+ Node n8n Importer (B5), Workflow Evals (A7) & NL Drafter (A8):**
   - `POST /api/plugins/import-openapi`: turns any OpenAPI 3 spec (URL or JSON) into working FlowForge plugin nodes with auth scheme hints & parameter fields.
-  - `POST /api/workflows/import-n8n`: maps **55+ common n8n node types**, converts common `$('Node').item.json` / `$json['k']` expressions, and returns a structured `import_report`.
+  - `POST /api/workflows/import-n8n`: maps **65+ common n8n node types**, converts common `$('Node').item.json` / `$json['k']` expressions, and returns a structured `import_report`.
   - **Workflow Evals (`cli.py eval <id> --min-score 1.0` / `POST /api/workflows/{id}/eval`):** save trigger payloads + field assertions (`equals`, `approx`, `contains`, `exists`) per workflow and gate changes in CI with versioned score history.
   - **✨ Describe-It Draft Generator (`POST /api/workflows/draft` + `✨ Draft` button):** generates an auto-laid-out, schema-validated unsaved draft graph from plain English.
-- **48 Nodes (46 Built-ins + 2 Drop-in Plugins):**
-  - *Triggers (3):* Manual Trigger, Live HTTP Webhook, Schedule Trigger
-  - *Actions (13):* HTTP Request, AI / LLM, AI Agent (Tools), Structured Extract (Checked), Respond to Webhook, Notify, Send Email (SMTP), Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), **MCP Client**
+- **56 Nodes (54 Built-ins + 2 Drop-in Plugins):**
+  - *Triggers (4):* Manual Trigger, Live HTTP Webhook, Schedule Trigger, **Folder Watcher (New/Changed Files)**
+  - *Actions (20):* HTTP Request, AI / LLM, **AI Agent (Tools + Memory)**, Structured Extract (Checked), **RAG Document Chunker**, **RAG Vector Store Index**, **RAG Hybrid Retriever**, **RAG Answer (Cited + Checked)**, Respond to Webhook, Notify, Send Email (SMTP), **Microsoft Graph (M365)**, **Google Workspace (Gmail/Drive/Sheets)**, **SFTP / FTP File Transfer**, Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), **MCP Client**
   - *Logic (10):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, Wait / Resume, Human Approval, **Guardrails (PII / Policy)**, No Operation, Stop and Error
   - *Data (20):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, Aggregate, Summarize, Sort, Limit, Remove Duplicates, Rename Keys, Compare Datasets, Date & Time, Crypto / Hash, HTML Extract, XML ↔ JSON, Markdown ↔ HTML, Edit Image (Pillow)
   - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build
-- **12 Seeded Starter Workflows** (including *POPIA Guardrails: SA ID Luhn & Injection Gate (A6)*).
+- **13 Seeded Starter Workflows** (including *POPIA Guardrails (A6)* and *Local Hybrid RAG: Policy Q&A + Citation Gate (A5)*).
 
 ## Quickstart (Local Python)
 
@@ -106,7 +114,8 @@ docker compose up -d
 
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
-- **Not yet implemented (optional future expansions):** Dedicated Microsoft Graph / Google / SFTP / S3 provider SDK wrappers (`B3` — HTTP Request + OAuth2 PKCE already connects to any REST API), local embedding vector store (`A5` RAG), and multi-user RBAC/SSO (intentionally deferred for local single-user use).
+- **Optional heavyweight extras not bundled by default:** Installing `sentence-transformers` enables neural `BAAI/bge-small-en-v1.5` embeddings for RAG (defaults to zero-dependency `local_hash` + BM25 hybrid or Ollama embeddings); installing `paramiko` enables SSH SFTP transport (`ftp`/`ftps`/`local_mirror` work out of the box).
+- **GitHub Actions CI template:** A ready-to-run Python 3.11–3.13 CI workflow is included at `docs/ci.yml` — copy it to `.github/workflows/ci.yml` once your GitHub token has the `workflow` scope (`gh auth refresh -s workflow`).
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

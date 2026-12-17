@@ -52,6 +52,11 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   - **🔐 Tamper-Evident Audit Hash Chain:** Every persisted execution is SHA-256 hash-chained from `GENESIS`; `cli.py verify` / `GET /api/audit/verify` proves no historical execution or approval was altered.
   - **🔍 Workflow Linter (`cli.py lint` / `GET /api/workflows/{id}/lint`):** Flags hardcoded secrets, pinned demo data in active workflows, unapproved AI external sends, missing error handling, and disallowed HTTP hosts.
   - **🐍 Export to Standalone Python (`cli.py export-python` / `GET /api/workflows/{id}/export-python`):** Generates a clean, zero-FlowForge-dependency `asyncio` Python script runnable in cron, Lambda, or Step Functions.
+- **OpenAPI 3 Auto-Node Generator (B1), 50+ Node n8n Importer (B5), Workflow Evals (A7) & NL Drafter (A8):**
+  - `POST /api/plugins/import-openapi`: turns any OpenAPI 3 spec (URL or JSON) into working FlowForge plugin nodes with auth scheme hints & parameter fields.
+  - `POST /api/workflows/import-n8n`: maps **55+ common n8n node types**, converts common `$('Node').item.json` / `$json['k']` expressions, and returns a structured `import_report`.
+  - **Workflow Evals (`cli.py eval <id> --min-score 1.0` / `POST /api/workflows/{id}/eval`):** save trigger payloads + field assertions (`equals`, `approx`, `contains`, `exists`) per workflow and gate changes in CI with versioned score history.
+  - **✨ Describe-It Draft Generator (`POST /api/workflows/draft` + `✨ Draft` button):** generates an auto-laid-out, schema-validated unsaved draft graph from plain English.
 - **48 Nodes (46 Built-ins + 2 Drop-in Plugins):**
   - *Triggers (3):* Manual Trigger, Live HTTP Webhook, Schedule Trigger
   - *Actions (13):* HTTP Request, AI / LLM, AI Agent (Tools), Structured Extract (Checked), Respond to Webhook, Notify, Send Email (SMTP), Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), **MCP Client**
@@ -81,6 +86,7 @@ Open **`http://localhost:8600`** and click **▶ Run** (or `Ctrl+Enter`).
 & ".\.venv\Scripts\python.exe" cli.py run wf_resilient_parallel --simulate
 & ".\.venv\Scripts\python.exe" cli.py lint
 & ".\.venv\Scripts\python.exe" cli.py verify
+& ".\.venv\Scripts\python.exe" cli.py eval wf_webhook_triage --min-score 1.0
 & ".\.venv\Scripts\python.exe" cli.py export-python wf_fx_monitor -o fx_standalone.py
 & ".\.venv\Scripts\python.exe" cli.py export-all ./workflows
 & ".\.venv\Scripts\python.exe" cli.py import-all ./workflows
@@ -100,7 +106,7 @@ docker compose up -d
 
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
-- **Not yet implemented (optional future expansions):** OpenAPI auto-node generator (`B1`), Microsoft Graph / Google / SFTP / S3 provider SDK wrappers (`B3`), Local RAG vector store (`A5`), Workflow eval suite (`A7`), and NL-to-workflow draft generator (`A8`).
+- **Not yet implemented (optional future expansions):** Dedicated Microsoft Graph / Google / SFTP / S3 provider SDK wrappers (`B3` — HTTP Request + OAuth2 PKCE already connects to any REST API), local embedding vector store (`A5` RAG), and multi-user RBAC/SSO (intentionally deferred for local single-user use).
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

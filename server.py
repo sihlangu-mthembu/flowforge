@@ -28,11 +28,14 @@ from pydantic import BaseModel
 
 import flowforge.nodes as ff_nodes
 from flowforge.binary import resolve_binary_ref, save_binary
+from flowforge.drafter import draft_workflow_from_prompt
 from flowforge.engine import TRIGGER_TYPES, maybe_trigger_error_workflow, run_single_node, run_workflow
+from flowforge.evals import run_workflow_evals
 from flowforge.exporter import export_workflow_to_python
 from flowforge.expressions import ExpressionError, resolve_value
 from flowforge.importer import import_n8n_workflow
 from flowforge.linter import lint_workflow
+from flowforge.openapi_gen import generate_openapi_nodes, load_openapi_spec
 from flowforge.queue import JobQueue
 from flowforge.seed import seed_if_empty
 from flowforge.storage import DEFAULT_DB, Store
@@ -317,6 +320,36 @@ def reload_plugins_endpoint():
     return {"count": len(cat), "nodes": cat}
 
 
+@app.post("/api/plugins/import-openapi")
+async def import_openapi_plugins(request: Request):
+    """B1: Generate drop-in FlowForge plugin nodes from an OpenAPI 3 spec (JSON or URL)."""
+    body = await request.json()
+    spec_src = body.get("spec") if isinstance(body, dict) and "spec" in body else body
+    prefix = str(body.get("prefix") or "") if isinstance(body, dict) else ""
+    write_files = bool(body.get("write_plugin_file", True)) if isinstance(body, dict) else True
+    try:
+        spec = await load_openapi_spec(spec_src)
+        gen = generate_openapi_nodes(spec, prefix=prefix, write_plugin_file=write_files)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"OpenAPI import failed: {exc}")
+    if write_files:
+        ff_nodes.reload_plugins()
+    return {"title": gen["title"], "base_url": gen["base_url"], "auth_hint": gen["auth_hint"], "count": gen["count"], "nodes": gen["nodes"]}
+
+
+@app.post("/api/workflows/draft")
+async def draft_workflow_endpoint(request: Request):
+    """A8: Draft a validated, auto-laid-out unsaved workflow from a plain-English description."""
+    body = await request.json()
+    prompt = str((body or {}).get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Provide a workflow description in 'prompt'")
+    try:
+        return draft_workflow_from_prompt(prompt)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.post("/api/expressions/eval")
 def eval_expression_preview(payload: ExpressionPreviewPayload):
     """Live Inspector expression evaluator (E1). Secret values are masked in preview."""
@@ -560,7 +593,35 @@ async def import_n8n(request: Request):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}")
     converted = import_n8n_workflow(raw)
-    return store.save_workflow(converted)
+    report = converted.pop("import_report", {})
+    saved = store.save_workflow(converted)
+    return {**saved, "import_report": report}
+
+
+@app.get("/api/workflows/{wf_id}/eval-cases")
+def list_eval_cases_endpoint(wf_id: str):
+    return {"cases": store.list_eval_cases(wf_id), "runs": store.list_eval_runs(wf_id)}
+
+
+@app.post("/api/workflows/{wf_id}/eval-cases")
+async def save_eval_case_endpoint(wf_id: str, request: Request):
+    if not store.get_workflow(wf_id):
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    body = await request.json()
+    return store.save_eval_case(
+        wf_id,
+        str(body.get("name") or "Eval Case"),
+        body.get("trigger_payload"),
+        body.get("assertions") or [],
+        case_id=body.get("id"),
+    )
+
+
+@app.post("/api/workflows/{wf_id}/eval")
+async def run_eval_endpoint(wf_id: str, min_score: float = 1.0):
+    if not store.get_workflow(wf_id):
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    return await run_workflow_evals(store, wf_id, min_score=min_score)
 
 
 @app.get("/api/executions")

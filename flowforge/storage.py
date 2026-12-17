@@ -117,6 +117,27 @@ CREATE TABLE IF NOT EXISTS audit_chain (
     recorded_at  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS eval_cases (
+    id                   TEXT PRIMARY KEY,
+    workflow_id          TEXT NOT NULL,
+    name                 TEXT NOT NULL,
+    trigger_payload_json TEXT,
+    assertions_json      TEXT NOT NULL,
+    created_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eval_wf ON eval_cases (workflow_id);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id          TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    version_num INTEGER NOT NULL DEFAULT 0,
+    score       REAL NOT NULL,
+    passed      INTEGER NOT NULL,
+    total       INTEGER NOT NULL,
+    report_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS secrets (
     key        TEXT PRIMARY KEY,
     value_b64  TEXT NOT NULL,
@@ -495,6 +516,73 @@ class Store:
                     }
                 expected_prev = r["chain_hash"]
             return {"valid": True, "checked": checked, "head_hash": expected_prev}
+
+    # --- A7 / Phase 6.5: Workflow Eval & Regression Cases ---
+    def save_eval_case(
+        self,
+        workflow_id: str,
+        name: str,
+        trigger_payload: dict[str, Any] | None,
+        assertions: list[dict[str, Any]],
+        case_id: str | None = None,
+    ) -> dict[str, Any]:
+        cid = str(case_id or f"ev_{uuid.uuid4().hex[:8]}")
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO eval_cases
+                    (id, workflow_id, name, trigger_payload_json, assertions_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (cid, workflow_id, name.strip() or cid, json.dumps(trigger_payload) if trigger_payload is not None else None, json.dumps(assertions), now),
+            )
+        return {"id": cid, "workflow_id": workflow_id, "name": name.strip() or cid, "trigger_payload": trigger_payload, "assertions": assertions, "created_at": now}
+
+    def list_eval_cases(self, workflow_id: str) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM eval_cases WHERE workflow_id = ? ORDER BY created_at ASC", (workflow_id,)).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "workflow_id": r["workflow_id"],
+                    "name": r["name"],
+                    "trigger_payload": json.loads(r["trigger_payload_json"]) if r["trigger_payload_json"] else None,
+                    "assertions": json.loads(r["assertions_json"]),
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def save_eval_run(self, workflow_id: str, version_num: int, score: float, passed: int, total: int, report: dict[str, Any]) -> dict[str, Any]:
+        rid = f"evr_{uuid.uuid4().hex[:8]}"
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO eval_runs (id, workflow_id, version_num, score, passed, total, report_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (rid, workflow_id, int(version_num), float(score), int(passed), int(total), json.dumps(report), now),
+            )
+        return {"id": rid, "workflow_id": workflow_id, "version_num": version_num, "score": score, "passed": passed, "total": total, "created_at": now}
+
+    def list_eval_runs(self, workflow_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM eval_runs WHERE workflow_id = ? ORDER BY created_at DESC LIMIT ?", (workflow_id, limit)).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "workflow_id": r["workflow_id"],
+                    "version_num": r["version_num"],
+                    "score": r["score"],
+                    "passed": r["passed"],
+                    "total": r["total"],
+                    "report": json.loads(r["report_json"]),
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
 
     def _record_impact(self, ex: dict[str, Any]) -> None:
         wf = self.get_workflow(ex["workflow_id"])

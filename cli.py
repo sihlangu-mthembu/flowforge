@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from flowforge.engine import run_workflow
+from flowforge.evals import run_workflow_evals
 from flowforge.exporter import export_workflow_to_python
 from flowforge.importer import import_n8n_workflow
 from flowforge.linter import lint_workflow
@@ -138,6 +139,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if res["valid"] else 1
 
 
+def cmd_eval(args: argparse.Namespace) -> int:
+    """A7 / Phase 6.5: Run workflow regression/eval test cases and gate CI by min_score."""
+    store = _load_store(args.db)
+    rep = asyncio.run(run_workflow_evals(store, args.workflow_id, min_score=float(args.min_score)))
+    print(json.dumps(rep, indent=2))
+    return 0 if rep["gate_passed"] else 1
+
+
 def cmd_export_python(args: argparse.Namespace) -> int:
     """Phase 6.6: Export workflow as a standalone asyncio Python script."""
     store = _load_store(args.db)
@@ -174,6 +183,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ver = sub.add_parser("verify", help="Verify tamper-evident execution audit hash chain")
     p_ver.set_defaults(func=cmd_verify)
+
+    p_eval = sub.add_parser("eval", help="Run saved regression/eval cases for a workflow")
+    p_eval.add_argument("workflow_id", help="Workflow ID to evaluate")
+    p_eval.add_argument("--min-score", type=float, default=1.0, help="Minimum pass score (0.0-1.0)")
+    p_eval.set_defaults(func=cmd_eval)
 
     p_exppy = sub.add_parser("export-python", help="Export a workflow to a standalone asyncio Python script")
     p_exppy.add_argument("workflow_id", help="Workflow ID to export")

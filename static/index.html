@@ -410,6 +410,7 @@
         <button class="btn" id="btn-undo" title="Undo (Ctrl+Z)" style="padding:5px 8px;">↶</button>
         <button class="btn" id="btn-redo" title="Redo (Ctrl+Y)" style="padding:5px 8px;">↷</button>
         <button class="btn" id="btn-add-note" title="Add Sticky Note">+ Note</button>
+        <button class="btn" id="btn-draft-ai" title="Describe a workflow in English to generate an unsaved draft (A8)" style="border-color:rgba(168,85,247,0.5);color:#d8b4fe;">✨ Draft</button>
         <button class="btn" id="btn-quick-k" title="Quick Node Palette (Ctrl+K)">⌘K</button>
       </div>
       <div class="hud-group">
@@ -490,6 +491,24 @@
       <button class="btn" onclick="closeModal('modal-versions')">✕</button>
     </div>
     <div class="modal-body" id="versions-list"></div>
+  </div>
+</div>
+
+<!-- Describe-It Draft Workflow Modal (A8) -->
+<div class="modal-bg" id="modal-draft">
+  <div class="modal" style="width:540px;">
+    <div class="modal-head">
+      <span>✨ Describe a Workflow → Validated Draft (A8)</span>
+      <button class="btn" onclick="closeModal('modal-draft')">✕</button>
+    </div>
+    <div class="modal-body">
+      <p style="color:var(--muted);margin-top:0;">Describe what should happen. FlowForge validates every node &amp; edge against the live catalog, runs Auto-Layout, and opens it unsaved for your review.</p>
+      <textarea id="draft-prompt" style="width:100%;min-height:110px;" placeholder="When a webhook with a PDF invoice arrives, extract supplier, subtotal, vat and total, check VAT is 15%, and post exceptions to Slack"></textarea>
+      <div style="margin-top:12px;display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" onclick="closeModal('modal-draft')">Cancel</button>
+        <button class="btn btn-primary" id="btn-do-draft">✨ Generate Draft</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -1774,6 +1793,27 @@ function openQuickK() {
   renderQuickK('');
   setTimeout(() => inp.focus(), 30);
 }
+document.getElementById('btn-draft-ai').onclick = () => openModal('modal-draft');
+document.getElementById('btn-do-draft').onclick = async () => {
+  const prompt = document.getElementById('draft-prompt').value.trim();
+  if (!prompt) return toast('Describe the workflow first');
+  try {
+    const draft = await api('/api/workflows/draft', { method: 'POST', body: JSON.stringify({ prompt }) });
+    draft.id = 'wf_draft_' + Math.random().toString(36).slice(2, 7);
+    closeModal('modal-draft');
+    state.current = draft;
+    state.selectedNodeId = draft.nodes[0]?.id || null;
+    state.lastExec = null;
+    document.getElementById('wf-name').value = draft.name;
+    document.getElementById('wf-active').checked = false;
+    renderGraph();
+    renderInspector();
+    fitView();
+    toast(`Opened unsaved draft (${draft.nodes.length} nodes) — click Save to persist`);
+  } catch (err) {
+    toast(`Draft error: ${err.message}`);
+  }
+};
 document.getElementById('btn-quick-k').onclick = openQuickK;
 document.getElementById('quick-k-input').oninput = (e) => renderQuickK(e.target.value);
 document.getElementById('quick-k-input').onkeydown = (e) => {

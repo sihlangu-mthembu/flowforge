@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 import httpx
 
 from flowforge.expressions import resolve_value
-from flowforge.governance import build_agent_action_plan, verify_approved_plan
+from flowforge.governance import build_agent_action_plan, verify_signed_agent_plan
 from flowforge.llm import call_llm_with_tools
 
 _SIDE_EFFECT_PREFIXES = ("send_", "post_", "write_", "pay_", "delete_", "transfer_", "publish_", "create_", "update_")
@@ -176,11 +176,19 @@ async def execute_ai_agent_node(
             "latency_ms": 0.0,
         }
 
+        wf_remaining_budget = (workflow or {}).get("_runtime_remaining_cost_usd")
+        wf_budget_cap = float(wf_remaining_budget) if wf_remaining_budget is not None else 0.0
+        approved_plan_token = (workflow or {}).get("_runtime_approved_plan_token")
+
         for step in range(max_steps):
             if max_cost_usd > 0 and tot_usage["cost_usd"] >= max_cost_usd:
                 budget_stopped = True
                 final_ans = f"Stopped: cost budget (${max_cost_usd:.4f}) reached."
                 break
+            if wf_budget_cap > 0 and tot_usage["cost_usd"] >= wf_budget_cap:
+                raise RuntimeError(
+                    f"CostBudgetExceeded: agent cost (${tot_usage['cost_usd']:.6f}) reached workflow max_cost_usd remaining (${wf_budget_cap:.6f})"
+                )
 
             r_llm = await call_llm_with_tools(
                 provider=provider,
@@ -197,6 +205,12 @@ async def execute_ai_agent_node(
             tot_usage["total_tokens"] += u["total_tokens"]
             tot_usage["cost_usd"] = round(tot_usage["cost_usd"] + u["cost_usd"], 6)
             tot_usage["latency_ms"] = round(tot_usage["latency_ms"] + u["latency_ms"], 1)
+
+            # In-loop workflow cost budget check right after each LLM call (never wait for node end!)
+            if wf_budget_cap > 0 and tot_usage["cost_usd"] > wf_budget_cap:
+                raise RuntimeError(
+                    f"CostBudgetExceeded: agent cumulative cost (${tot_usage['cost_usd']:.6f}) exceeded workflow remaining budget (${wf_budget_cap:.6f})"
+                )
 
             tcalls = r_llm.get("tool_calls") or []
             if not tcalls:
@@ -215,17 +229,29 @@ async def execute_ai_agent_node(
                     observations.append(f"[{tname}] {obs}")
                     continue
 
-                # Side-effect gating + Part 4 Explain-and-Check Plan Review!
+                # Side-effect gating + Server-Side Signed, Single-Use, Expiring Plan Approval!
+                # NEVER trust item["approved_agent_plan"] — approval comes ONLY from server-side DB records created by /approve.
                 if _is_side_effect_tool(tname, tmeta):
                     if simulate:
                         obs = json.dumps({"simulated": True, "would_call_tool": tname, "arguments": targs})
                         tool_log.append({"step": step + 1, "tool": tname, "arguments": targs, "simulated": True, "observation": obs})
                         observations.append(f"[{tname}] {obs}")
                         continue
-                    approved_plan = item.get("approved_agent_plan") if isinstance(item, dict) else None
-                    if approved_plan is not None:
-                        # Enforce exact match with the human-approved plan — block any drift!
-                        verify_approved_plan(approved_plan, tname, targs)
+
+                    server_plan = None
+                    if store is not None and execution_id and hasattr(store, "get_approved_agent_plan"):
+                        server_plan = store.get_approved_agent_plan(execution_id, token=approved_plan_token)
+
+                    if server_plan is not None:
+                        verify_signed_agent_plan(
+                            store.signing_key(),
+                            server_plan,
+                            execution_id=execution_id,
+                            tool=tname,
+                            arguments=targs,
+                        )
+                        if not store.consume_agent_plan(server_plan["id"]):
+                            raise ValueError("Agent approval already consumed (single-use approval cannot be replayed)")
                     elif require_approval:
                         rationale = str(r_llm.get("text") or f"Agent proposes calling side-effect tool '{tname}'.").strip()
                         action_plan = build_agent_action_plan(tname, targs, rationale)
@@ -249,7 +275,7 @@ async def execute_ai_agent_node(
                                 "node_type": "human_approval",
                                 "mode": "approval",
                                 "title": f"Approve Agent Action Plan: {tname}",
-                                "summary": f"Plan hash {action_plan['plan_hash'][:12]} | Tool '{tname}' | Args: {json.dumps(targs)[:260]} | Why: {rationale[:180]}",
+                                "summary": f"Tool '{tname}' | Args: {json.dumps(targs)[:260]} | Why: {rationale[:180]}",
                                 "form_fields": "approver,comment",
                                 "resume_at": None,
                                 "items": [pending_payload],

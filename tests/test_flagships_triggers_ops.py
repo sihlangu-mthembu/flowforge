@@ -339,18 +339,22 @@ class TestTriggersValidationOpsAndFlagships(unittest.TestCase):
                 self.assertEqual(client.get("/metrics", headers={"Host": "evil.com"}).status_code, 403)
                 self.assertEqual(client.get("/api/metrics", headers={"Host": "evil.com"}).status_code, 403)
 
-            # Backup & Restore CLI roundtrip (verifies SQLite + .vault.key + Fernet decryption)
+            # Backup & Restore CLI roundtrip (default backup excludes .vault.key so secrets aren't in plaintext alongside key)
             bkp_zip = Path(td.name) / "snapshot.zip"
             self.assertEqual(cli.main(["--db", str(db_path), "backup", str(bkp_zip)]), 0)
             self.assertTrue(bkp_zip.exists())
+            with zipfile.ZipFile(bkp_zip, "r") as zchk:
+                self.assertNotIn(".vault.key", zchk.namelist())
 
             restored_dir = Path(td.name) / "restored_data"
             self.assertEqual(cli.main(["restore", str(bkp_zip), "--data-dir", str(restored_dir)]), 0)
+            # Supplying the separately stored vault key decrypts secrets cleanly
+            (restored_dir / ".vault.key").write_bytes(st.key_path.read_bytes())
             restored_store = Store(restored_dir / "flowforge.db")
             self.assertEqual(restored_store.get_secrets_map().get("CUSTODIAN_KEY"), "super-secret-value-123")
             self.assertIsNotNone(restored_store.get_workflow("wf_flagship_manager_fees"))
 
-            # Tampered backup must fail SHA-256 verification
+            # Corrupted backup must fail SHA-256 corruption check
             tampered_zip = Path(td.name) / "tampered.zip"
             with zipfile.ZipFile(bkp_zip, "r") as zin, zipfile.ZipFile(tampered_zip, "w") as zout:
                 for info in zin.infolist():

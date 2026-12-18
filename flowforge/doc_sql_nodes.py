@@ -77,13 +77,31 @@ DOC_SQL_NODE_SPECS: list[dict[str, Any]] = [
 DOC_SQL_NODE_TYPES = {s["type"] for s in DOC_SQL_NODE_SPECS}
 _SAFE_TBL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _READONLY_SQL_RE = re.compile(r"^\s*(?:SELECT|WITH)\b", re.I)
-_FORBIDDEN_SQL_RE = re.compile(r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|ATTACH|DETACH|CREATE|COPY|PRAGMA)\b", re.I)
+_FORBIDDEN_SQL_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|ATTACH|DETACH|CREATE|COPY|PRAGMA|SET|INSTALL|LOAD|EXPORT|IMPORT)\b",
+    re.I,
+)
+_SQL_STRING_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
+DEFAULT_SQL_MAX_ROWS = 10_000
 
 
-def _run_sql_over_items(items: list[dict[str, Any]], query: str, table_name: str = "items") -> tuple[list[dict[str, Any]], str]:
-    """Execute read-only analytical SQL over incoming items using DuckDB if available, else SQLite in-memory."""
+def _strip_sql_string_literals(sql: str) -> str:
+    """Replace SQL single-quoted string literals with '' so keyword checks ignore literal text (e.g. WHERE note = 'update')."""
+    return _SQL_STRING_LITERAL_RE.sub("''", sql)
+
+
+def _run_sql_over_items(
+    items: list[dict[str, Any]],
+    query: str,
+    table_name: str = "items",
+    *,
+    force_engine: str | None = None,
+    max_rows: int = DEFAULT_SQL_MAX_ROWS,
+) -> tuple[list[dict[str, Any]], str]:
+    """Execute read-only analytical SQL over incoming items using locked-down DuckDB (no external access) or SQLite fallback."""
     q = str(query or "").strip()
-    if not q or not _READONLY_SQL_RE.match(q) or _FORBIDDEN_SQL_RE.search(q):
+    q_stripped = _strip_sql_string_literals(q)
+    if not q or not _READONLY_SQL_RE.match(q_stripped) or _FORBIDDEN_SQL_RE.search(q_stripped):
         raise ValueError("SQL Analytics only allows read-only SELECT / WITH queries.")
     tname = table_name if _SAFE_TBL_RE.match(table_name) else "items"
     clean_rows = [{k: v for k, v in r.items() if k != "binary"} for r in items if isinstance(r, dict)]
@@ -91,32 +109,45 @@ def _run_sql_over_items(items: list[dict[str, Any]], query: str, table_name: str
     if not cols:
         return [], "sqlite"
 
-    # Prefer DuckDB if installed; seamlessly fall back to SQLite in-memory (which supports CTEs, GROUP BY & window functions).
-    try:
-        import duckdb  # type: ignore
-
-        con = duckdb.connect(database=":memory:")
+    # Prefer locked-down DuckDB (enable_external_access=False, lock_configuration=True) so file/URL table functions
+    # like read_text, read_csv, read_parquet, read_json, glob, and httpfs are blocked at the engine level.
+    if force_engine != "sqlite":
         try:
-            col_defs = []
-            for c in cols:
-                sample = next((r[c] for r in clean_rows if r.get(c) is not None), None)
-                ctype = "DOUBLE" if isinstance(sample, (int, float)) and not isinstance(sample, bool) else "VARCHAR"
-                col_defs.append(f'"{c}" {ctype}')
-            con.execute(f'CREATE TABLE "{tname}" ({", ".join(col_defs)})')
-            placeholders = ", ".join("?" for _ in cols)
-            for r in clean_rows:
-                vals = [
-                    json.dumps(r.get(c)) if isinstance(r.get(c), (dict, list)) else r.get(c)
-                    for c in cols
-                ]
-                con.execute(f'INSERT INTO "{tname}" VALUES ({placeholders})', vals)
-            rel = con.execute(q)
-            out_cols = [d[0] for d in rel.description]
-            return [dict(zip(out_cols, row)) for row in rel.fetchall()], "duckdb"
-        finally:
-            con.close()
-    except ImportError:
-        pass
+            import duckdb  # type: ignore
+
+            con = None
+            try:
+                con = duckdb.connect(
+                    database=":memory:",
+                    config={"enable_external_access": False, "lock_configuration": True},
+                )
+            except Exception:
+                # If the installed DuckDB does not support these lockdown options, fall back safely to SQLite.
+                con = None
+
+            if con is not None:
+                try:
+                    col_defs = []
+                    for c in cols:
+                        sample = next((r[c] for r in clean_rows if r.get(c) is not None), None)
+                        ctype = "DOUBLE" if isinstance(sample, (int, float)) and not isinstance(sample, bool) else "VARCHAR"
+                        col_defs.append(f'"{c}" {ctype}')
+                    con.execute(f'CREATE TABLE "{tname}" ({", ".join(col_defs)})')
+                    placeholders = ", ".join("?" for _ in cols)
+                    for r in clean_rows:
+                        vals = [
+                            json.dumps(r.get(c)) if isinstance(r.get(c), (dict, list)) else r.get(c)
+                            for c in cols
+                        ]
+                        con.execute(f'INSERT INTO "{tname}" VALUES ({placeholders})', vals)
+                    rel = con.execute(q)
+                    out_cols = [d[0] for d in rel.description]
+                    fetched = rel.fetchmany(max(1, int(max_rows)))
+                    return [dict(zip(out_cols, row)) for row in fetched], "duckdb"
+                finally:
+                    con.close()
+        except ImportError:
+            pass
 
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
@@ -134,7 +165,8 @@ def _run_sql_over_items(items: list[dict[str, Any]], query: str, table_name: str
                 for c in cols
             ]
             conn.execute(f'INSERT INTO "{tname}" VALUES ({placeholders})', vals)
-        rows = conn.execute(q).fetchall()
+        cur = conn.execute(q)
+        rows = cur.fetchmany(max(1, int(max_rows)))
         return [dict(row) for row in rows], "sqlite"
     finally:
         conn.close()

@@ -269,10 +269,29 @@ CREATE TABLE IF NOT EXISTS prompt_registry (
     user_prompt      TEXT NOT NULL DEFAULT '',
     eval_workflow_id TEXT NOT NULL DEFAULT '',
     eval_score       REAL,
-    status           TEXT NOT NULL DEFAULT 'active',
+    status           TEXT NOT NULL DEFAULT 'draft',
+    unevaluated      INTEGER NOT NULL DEFAULT 0,
+    forced_by        TEXT NOT NULL DEFAULT '',
     created_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_prompt_name_ver ON prompt_registry (name, version DESC);
+
+CREATE TABLE IF NOT EXISTS approved_agent_plans (
+    id             TEXT PRIMARY KEY,
+    execution_id   TEXT NOT NULL,
+    token          TEXT NOT NULL UNIQUE,
+    tool           TEXT NOT NULL,
+    args_hash      TEXT NOT NULL,
+    arguments_json TEXT NOT NULL,
+    rationale      TEXT NOT NULL DEFAULT '',
+    approver       TEXT NOT NULL,
+    expires_at     TEXT NOT NULL,
+    hmac_sig       TEXT NOT NULL,
+    consumed       INTEGER NOT NULL DEFAULT 0,
+    consumed_at    TEXT,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_plans_exec ON approved_agent_plans (execution_id, created_at DESC);
 """
 
 
@@ -398,6 +417,19 @@ class Store:
             ):
                 if col_name not in wcols:
                     conn.execute(f"ALTER TABLE waits ADD COLUMN {col_name} {col_def}")
+            pcols = {r["name"] for r in conn.execute("PRAGMA table_info(prompt_registry)").fetchall()}
+            for col_name, col_def in (
+                ("unevaluated", "INTEGER NOT NULL DEFAULT 0"),
+                ("forced_by", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in pcols:
+                    conn.execute(f"ALTER TABLE prompt_registry ADD COLUMN {col_name} {col_def}")
+
+    def signing_key(self) -> bytes:
+        """Return server-held HMAC key bytes derived from the local vault key."""
+        if not self.key_path.exists():
+            self._load_or_create_fernet()
+        return self.key_path.read_bytes().strip()
 
     def _load_or_create_fernet(self) -> Fernet:
         if self.key_path.exists():
@@ -1637,7 +1669,9 @@ class Store:
         *,
         eval_workflow_id: str = "",
         eval_score: float | None = None,
-        status: str = "active",
+        status: str = "draft",
+        unevaluated: bool = False,
+        forced_by: str = "",
     ) -> dict[str, Any]:
         pname = str(name or "").strip()
         if not pname:
@@ -1651,10 +1685,25 @@ class Store:
                 conn.execute("UPDATE prompt_registry SET status = 'archived' WHERE name = ? AND status = 'active'", (pname,))
             conn.execute(
                 """
-                INSERT INTO prompt_registry (id, name, version, system_prompt, user_prompt, eval_workflow_id, eval_score, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO prompt_registry (
+                    id, name, version, system_prompt, user_prompt, eval_workflow_id, eval_score,
+                    status, unevaluated, forced_by, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (pid, pname, ver, system_prompt, user_prompt, eval_workflow_id, eval_score, status, now),
+                (
+                    pid,
+                    pname,
+                    ver,
+                    system_prompt,
+                    user_prompt,
+                    eval_workflow_id,
+                    eval_score,
+                    status,
+                    1 if unevaluated else 0,
+                    str(forced_by or ""),
+                    now,
+                ),
             )
         return {
             "id": pid,
@@ -1665,8 +1714,47 @@ class Store:
             "eval_workflow_id": eval_workflow_id,
             "eval_score": eval_score,
             "status": status,
+            "unevaluated": bool(unevaluated),
+            "forced_by": str(forced_by or ""),
             "created_at": now,
         }
+
+    def get_prompt_by_id(self, prompt_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            r = conn.execute("SELECT * FROM prompt_registry WHERE id = ?", (prompt_id,)).fetchone()
+        if not r:
+            return None
+        d = dict(r)
+        d["unevaluated"] = bool(d.get("unevaluated"))
+        return d
+
+    def promote_prompt_version(
+        self,
+        prompt_id: str,
+        *,
+        eval_workflow_id: str = "",
+        eval_score: float | None = None,
+        unevaluated: bool = False,
+        forced_by: str = "",
+    ) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            r = conn.execute("SELECT * FROM prompt_registry WHERE id = ?", (prompt_id,)).fetchone()
+            if not r:
+                return None
+            pname = r["name"]
+            conn.execute("UPDATE prompt_registry SET status = 'archived' WHERE name = ? AND status = 'active'", (pname,))
+            conn.execute(
+                """
+                UPDATE prompt_registry
+                SET status = 'active', eval_workflow_id = ?, eval_score = ?, unevaluated = ?, forced_by = ?
+                WHERE id = ?
+                """,
+                (eval_workflow_id, eval_score, 1 if unevaluated else 0, str(forced_by or ""), prompt_id),
+            )
+            updated = conn.execute("SELECT * FROM prompt_registry WHERE id = ?", (prompt_id,)).fetchone()
+        d = dict(updated)
+        d["unevaluated"] = bool(d.get("unevaluated"))
+        return d
 
     def list_prompts(self, name: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as conn:
@@ -1677,7 +1765,12 @@ class Store:
                 ).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM prompt_registry ORDER BY name ASC, version DESC").fetchall()
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["unevaluated"] = bool(d.get("unevaluated"))
+            out.append(d)
+        return out
 
     def get_active_prompt(self, name: str) -> dict[str, Any] | None:
         with self._conn() as conn:
@@ -1685,4 +1778,101 @@ class Store:
                 "SELECT * FROM prompt_registry WHERE name = ? AND status = 'active' ORDER BY version DESC LIMIT 1",
                 (name,),
             ).fetchone()
-        return dict(r) if r else None
+        if not r:
+            return None
+        d = dict(r)
+        d["unevaluated"] = bool(d.get("unevaluated"))
+        return d
+
+    # --- Security Fix 1: Server-side Signed, Single-Use, Expiring Agent Plan Approvals ---
+    def create_approved_agent_plan(
+        self,
+        *,
+        execution_id: str,
+        token: str,
+        tool: str,
+        arguments: dict[str, Any],
+        rationale: str,
+        approver: str,
+        ttl_seconds: int = 900,
+    ) -> dict[str, Any]:
+        from datetime import timedelta
+        from flowforge.governance import compute_plan_hash, sign_agent_plan
+
+        now_dt = datetime.now(timezone.utc)
+        created_at = now_dt.isoformat(timespec="seconds")
+        expires_at = (now_dt + timedelta(seconds=max(1, int(ttl_seconds)))).isoformat(timespec="seconds")
+        args_hash = compute_plan_hash(tool, arguments or {})
+        sig = sign_agent_plan(
+            self.signing_key(),
+            execution_id=execution_id,
+            token=token,
+            tool=tool,
+            args_hash=args_hash,
+            approver=approver,
+            expires_at=expires_at,
+        )
+        pid = f"ap_{uuid.uuid4().hex[:10]}"
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO approved_agent_plans (
+                    id, execution_id, token, tool, args_hash, arguments_json, rationale,
+                    approver, expires_at, hmac_sig, consumed, consumed_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
+                """,
+                (
+                    pid,
+                    execution_id,
+                    token,
+                    str(tool),
+                    args_hash,
+                    json.dumps(arguments or {}, sort_keys=True),
+                    str(rationale or ""),
+                    str(approver),
+                    expires_at,
+                    sig,
+                    created_at,
+                ),
+            )
+        return {
+            "id": pid,
+            "execution_id": execution_id,
+            "token": token,
+            "tool": str(tool),
+            "args_hash": args_hash,
+            "arguments": arguments or {},
+            "rationale": str(rationale or ""),
+            "approver": str(approver),
+            "expires_at": expires_at,
+            "hmac_sig": sig,
+            "consumed": False,
+            "created_at": created_at,
+        }
+
+    def get_approved_agent_plan(self, execution_id: str, token: str | None = None) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            if token:
+                r = conn.execute(
+                    "SELECT * FROM approved_agent_plans WHERE execution_id = ? AND token = ?",
+                    (execution_id, token),
+                ).fetchone()
+            else:
+                r = conn.execute(
+                    "SELECT * FROM approved_agent_plans WHERE execution_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (execution_id,),
+                ).fetchone()
+        if not r:
+            return None
+        d = dict(r)
+        d["arguments"] = json.loads(d.get("arguments_json") or "{}")
+        d["consumed"] = bool(d.get("consumed"))
+        return d
+
+    def consume_agent_plan(self, plan_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE approved_agent_plans SET consumed = 1, consumed_at = ? WHERE id = ? AND consumed = 0",
+                (_now(), plan_id),
+            )
+            return cur.rowcount > 0

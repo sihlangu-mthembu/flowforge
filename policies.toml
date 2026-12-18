@@ -8,6 +8,7 @@ require_approval_or_check_for_ai_outbound = true
 require_guardrails_before_llm = false
 public_webhook_requires_justification = false
 allowed_external_hosts = []
+max_upload_mb = 25
 
 # Example time-bound exception:
 # [[exceptions]]

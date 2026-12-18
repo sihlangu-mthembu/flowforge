@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import io
 import json
 import math
+import os
+import shutil
 import sqlite3
 import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from cryptography.fernet import Fernet, InvalidToken
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -123,8 +128,41 @@ def export_opportunity_tracker_csv(store: Any) -> str:
     return buf.getvalue()
 
 
-def create_backup_archive(store: Any, out_zip_path: Path) -> dict[str, Any]:
-    """O: Safely snapshot SQLite DB (consistent sqlite3 backup), .vault.key, tools.toml & policies.toml into a zip."""
+_SCRYPT_N = 2**14
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+
+
+def _derive_fernet_key(passphrase: str, salt: bytes, *, n: int = _SCRYPT_N, r: int = _SCRYPT_R, p: int = _SCRYPT_P) -> bytes:
+    raw = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+    return base64.urlsafe_b64encode(raw)
+
+
+def is_encrypted_backup(backup_path: Path) -> bool:
+    """Return True if backup_path is a passphrase-encrypted FlowForge backup envelope."""
+    p = Path(backup_path)
+    if not p.exists():
+        return False
+    head = p.read_bytes()[:256]
+    return b"flowforge.backup.encrypted.v1" in head
+
+
+def create_backup_archive(
+    store: Any,
+    out_zip_path: Path,
+    *,
+    include_key: bool = False,
+    passphrase: str | None = None,
+) -> dict[str, Any]:
+    """O / Security Fix 3: Snapshot SQLite DB + configs with SHA-256 corruption check.
+
+    By default (.vault.key is NOT included) so secrets encrypted in SQLite cannot be decrypted
+    from the backup file alone. Pass include_key=True with a passphrase to produce an encrypted
+    full backup (scrypt + Fernet) containing both the DB and .vault.key.
+    """
+    if include_key and not (passphrase and passphrase.strip()):
+        raise ValueError("Passphrase is required when include_key=True so .vault.key is never stored in plaintext.")
+
     out_path = Path(out_zip_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     files: dict[str, bytes] = {}
@@ -140,7 +178,7 @@ def create_backup_archive(store: Any, out_zip_path: Path) -> dict[str, Any]:
             src.close()
         files["flowforge.db"] = snap_db.read_bytes()
 
-    if store.key_path.exists():
+    if include_key and store.key_path.exists():
         files[".vault.key"] = store.key_path.read_bytes()
     for cfg_name in ("tools.toml", "policies.toml"):
         p = ROOT_DIR / cfg_name
@@ -149,36 +187,128 @@ def create_backup_archive(store: Any, out_zip_path: Path) -> dict[str, Any]:
 
     manifest = {
         "schema": "flowforge.backup.v1",
+        "purpose": "SHA-256 corruption check (integrity of archived files, not tamper-proof authentication)",
+        "includes_key": bool(include_key and ".vault.key" in files),
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "files_sha256": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(files.items())},
     }
     files["backup_manifest.json"] = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
 
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for fname in sorted(files.keys()):
             zf.writestr(fname, files[fname])
-    return {"backup_path": str(out_path), "files": sorted(files.keys()), "bytes": out_path.stat().st_size}
+    zip_bytes = zip_buf.getvalue()
+
+    if include_key:
+        salt = os.urandom(16)
+        fkey = _derive_fernet_key(passphrase or "", salt)
+        token = Fernet(fkey).encrypt(zip_bytes)
+        envelope = {
+            "schema": "flowforge.backup.encrypted.v1",
+            "kdf": "scrypt",
+            "n": _SCRYPT_N,
+            "r": _SCRYPT_R,
+            "p": _SCRYPT_P,
+            "salt_b64": base64.b64encode(salt).decode("ascii"),
+            "ciphertext_b64": base64.b64encode(token).decode("ascii"),
+        }
+        out_path.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
+        return {
+            "backup_path": str(out_path),
+            "encrypted": True,
+            "includes_key": True,
+            "files": sorted(files.keys()),
+            "bytes": out_path.stat().st_size,
+            "note": "Encrypted full backup (scrypt + Fernet) containing DB and .vault.key.",
+        }
+
+    out_path.write_bytes(zip_bytes)
+    return {
+        "backup_path": str(out_path),
+        "encrypted": False,
+        "includes_key": False,
+        "files": sorted(files.keys()),
+        "bytes": out_path.stat().st_size,
+        "note": "The vault key (.vault.key) is not in this backup; store it separately.",
+    }
 
 
-def restore_backup_archive(backup_zip_path: Path, target_data_dir: Path) -> dict[str, Any]:
-    """O: Verify SHA-256 manifest and restore SQLite DB + .vault.key into target_data_dir."""
+def restore_backup_archive(
+    backup_zip_path: Path,
+    target_data_dir: Path,
+    *,
+    passphrase: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """O / Security Fix 3: Run SHA-256 corruption check and safely restore into target_data_dir.
+
+    Refuses to overwrite an existing non-empty data directory unless force=True.
+    When overwriting with force=True, copies existing flowforge.db and .vault.key into
+    <target_data_dir>/pre_restore_<timestamp>/ first.
+    """
     bpath = Path(backup_zip_path)
     if not bpath.exists():
         raise FileNotFoundError(f"Backup archive not found: {bpath}")
     tdir = Path(target_data_dir)
     tdir.mkdir(parents=True, exist_ok=True)
 
-    with zipfile.ZipFile(bpath, "r") as zf:
+    existing_core = [name for name in ("flowforge.db", ".vault.key") if (tdir / name).exists()]
+    if existing_core and not force:
+        raise FileExistsError(
+            f"Refusing to overwrite existing data in '{tdir}' ({', '.join(existing_core)}). "
+            "Pass --force to overwrite (a pre_restore_<timestamp> backup copy will be kept)."
+        )
+
+    raw_archive = bpath.read_bytes()
+    encrypted = False
+    if is_encrypted_backup(bpath):
+        encrypted = True
+        if not passphrase:
+            raise ValueError("This backup is encrypted; a passphrase is required to restore it.")
+        env = json.loads(raw_archive.decode("utf-8"))
+        salt = base64.b64decode(env["salt_b64"])
+        fkey = _derive_fernet_key(
+            passphrase,
+            salt,
+            n=int(env.get("n", _SCRYPT_N)),
+            r=int(env.get("r", _SCRYPT_R)),
+            p=int(env.get("p", _SCRYPT_P)),
+        )
+        try:
+            zip_bytes = Fernet(fkey).decrypt(base64.b64decode(env["ciphertext_b64"]))
+        except InvalidToken as exc:
+            raise ValueError("Invalid backup passphrase or corrupted encrypted backup.") from exc
+    else:
+        zip_bytes = raw_archive
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
         manifest = json.loads(zf.read("backup_manifest.json").decode("utf-8"))
         for fname, expected_sha in (manifest.get("files_sha256") or {}).items():
             raw = zf.read(fname)
             actual_sha = hashlib.sha256(raw).hexdigest()
             if actual_sha != expected_sha:
-                raise ValueError(f"Backup integrity check failed for '{fname}' (SHA-256 mismatch)")
+                raise ValueError(f"Backup corruption check failed for '{fname}' (SHA-256 mismatch)")
+
+        pre_restore_dir: str | None = None
+        if existing_core:
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            snap_dir = tdir / f"pre_restore_{ts}"
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            for name in existing_core:
+                shutil.copy2(tdir / name, snap_dir / name)
+            pre_restore_dir = str(snap_dir)
 
         restored: list[str] = []
         for core_name in ("flowforge.db", ".vault.key"):
             if core_name in zf.namelist():
                 (tdir / core_name).write_bytes(zf.read(core_name))
                 restored.append(core_name)
-    return {"restored_dir": str(tdir), "restored_files": restored, "verified": True}
+
+    return {
+        "restored_dir": str(tdir),
+        "restored_files": restored,
+        "encrypted": encrypted,
+        "pre_restore_backup": pre_restore_dir,
+        "corruption_check_passed": True,
+    }

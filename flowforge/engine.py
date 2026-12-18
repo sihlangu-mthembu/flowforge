@@ -81,6 +81,18 @@ def _node_opt(node: dict[str, Any], key: str, default: Any = None) -> Any:
     return default
 
 
+_UNTRUSTED_APPROVAL_KEYS = {"approved_agent_plan"}
+
+
+def _strip_untrusted_approval_fields(obj: Any) -> Any:
+    """Strip any user-supplied approved_agent_plan keys at the engine boundary."""
+    if isinstance(obj, dict):
+        return {k: _strip_untrusted_approval_fields(v) for k, v in obj.items() if k not in _UNTRUSTED_APPROVAL_KEYS}
+    if isinstance(obj, list):
+        return [_strip_untrusted_approval_fields(v) for v in obj]
+    return obj
+
+
 async def run_workflow(
     workflow: dict[str, Any],
     secrets: dict[str, str],
@@ -100,18 +112,29 @@ async def run_workflow(
     simulate: bool = False,
     now_override: datetime | str | None = None,
     env_override: str | None = None,
+    approved_plan_token: str | None = None,
 ) -> dict[str, Any]:
     """Execute a DAG via per-node async futures, supporting E5 pause/resume, E6 retry, E15 backfill, E16 $vars & cost budgets."""
     ex_id = str(execution_id or f"ex_{uuid.uuid4().hex[:10]}")
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.perf_counter()
 
+    if trigger_payload is not None:
+        trigger_payload = _strip_untrusted_approval_fields(trigger_payload)
+
     wf_settings = workflow.get("settings") or {}
     active_env = str(env_override or wf_settings.get("env") or "dev").strip().lower()
     runtime_vars = store.get_vars_map(active_env) if store is not None and hasattr(store, "get_vars_map") else {}
-    wf_ctx = {**workflow, "_runtime_vars": runtime_vars, "_runtime_now": now_override, "_runtime_env": active_env}
     max_wf_cost_usd = float(wf_settings.get("max_cost_usd") or 0.0)
     cumulative_ai_cost_usd = 0.0
+    wf_ctx = {
+        **workflow,
+        "_runtime_vars": runtime_vars,
+        "_runtime_now": now_override,
+        "_runtime_env": active_env,
+        "_runtime_approved_plan_token": approved_plan_token,
+        "_runtime_remaining_cost_usd": max_wf_cost_usd if max_wf_cost_usd > 0 else None,
+    }
 
     nodes: list[dict[str, Any]] = workflow.get("nodes") or []
     edges: list[dict[str, Any]] = workflow.get("edges") or []
@@ -213,9 +236,12 @@ async def run_workflow(
         node_timeout = float(timeout_raw) if timeout_raw is not None and float(timeout_raw) > 0 else None
 
         async def _call(batch: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+            safe_batch = [_strip_untrusted_approval_fields(it) if isinstance(it, dict) else it for it in batch]
+            if max_wf_cost_usd > 0:
+                wf_ctx["_runtime_remaining_cost_usd"] = max(0.0, round(max_wf_cost_usd - cumulative_ai_cost_usd, 6))
             coro = execute_node(
                 node,
-                batch,
+                safe_batch,
                 named_outputs,
                 secrets,
                 trigger_payload=trigger_payload if is_trigger else None,
@@ -409,6 +435,8 @@ async def run_workflow(
                                 },
                             )
                     cumulative_ai_cost_usd = round(cumulative_ai_cost_usd + node_cost, 6)
+                    if max_wf_cost_usd > 0:
+                        wf_ctx["_runtime_remaining_cost_usd"] = max(0.0, round(max_wf_cost_usd - cumulative_ai_cost_usd, 6))
                     if max_wf_cost_usd > 0 and cumulative_ai_cost_usd > max_wf_cost_usd:
                         budget_err = f"CostBudgetExceeded: workflow cumulative AI cost (${cumulative_ai_cost_usd:.6f}) exceeded max_cost_usd (${max_wf_cost_usd:.6f})"
                         errors.append(f"{label}: {budget_err}")

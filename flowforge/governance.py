@@ -6,6 +6,7 @@ import asyncio
 import calendar
 import datetime
 import hashlib
+import hmac
 import json
 import uuid
 from typing import Any
@@ -172,7 +173,7 @@ def compute_plan_hash(tool: str, arguments: dict[str, Any]) -> str:
 
 
 def build_agent_action_plan(tool: str, arguments: dict[str, Any], rationale: str = "") -> dict[str, Any]:
-    """Part 4 Explain-and-Check: structured side-effect action plan with tamper-evident hash."""
+    """Part 4 Explain-and-Check: structured side-effect action plan with canonical arguments hash."""
     return {
         "tool": str(tool),
         "arguments": arguments or {},
@@ -181,13 +182,77 @@ def build_agent_action_plan(tool: str, arguments: dict[str, Any], rationale: str
     }
 
 
-def verify_approved_plan(approved_plan: dict[str, Any], tool: str, arguments: dict[str, Any]) -> None:
-    """Block execution if the agent drifts from the human-approved tool or arguments."""
-    if not isinstance(approved_plan, dict):
-        raise ValueError("Invalid approved_agent_plan structure")
-    expected_hash = str(approved_plan.get("plan_hash") or "").strip()
+def sign_agent_plan(
+    secret_key: bytes,
+    *,
+    execution_id: str,
+    token: str,
+    tool: str,
+    args_hash: str,
+    approver: str,
+    expires_at: str,
+) -> str:
+    """Bind an approval record to a server-held key via HMAC-SHA256."""
+    msg = "|".join(
+        [
+            str(execution_id),
+            str(token),
+            str(tool),
+            str(args_hash),
+            str(approver),
+            str(expires_at),
+        ]
+    ).encode("utf-8")
+    return hmac.new(secret_key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_signed_agent_plan(
+    secret_key: bytes,
+    record: dict[str, Any],
+    *,
+    execution_id: str,
+    tool: str,
+    arguments: dict[str, Any],
+    now_dt: datetime.datetime | None = None,
+) -> None:
+    """Verify server-side HMAC signature, single-use status, expiry, execution binding, and zero argument drift."""
+    if not isinstance(record, dict):
+        raise ValueError("Missing server-side signed agent approval record")
+
+    expected_sig = sign_agent_plan(
+        secret_key,
+        execution_id=str(record.get("execution_id") or ""),
+        token=str(record.get("token") or ""),
+        tool=str(record.get("tool") or ""),
+        args_hash=str(record.get("args_hash") or ""),
+        approver=str(record.get("approver") or ""),
+        expires_at=str(record.get("expires_at") or ""),
+    )
+    actual_sig = str(record.get("hmac_sig") or "")
+    if not actual_sig or not hmac.compare_digest(actual_sig, expected_sig):
+        raise ValueError("Agent approval HMAC verification failed: stored approval record was tampered with")
+
+    if bool(record.get("consumed")):
+        raise ValueError("Agent approval already consumed (single-use approval cannot be replayed)")
+
+    now = now_dt or datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone.utc)
+    exp_raw = str(record.get("expires_at") or "").strip()
+    if not exp_raw:
+        raise ValueError("Agent approval missing expires_at timestamp")
+    exp_iso = exp_raw[:-1] + "+00:00" if exp_raw.endswith("Z") else exp_raw
+    exp_dt = datetime.datetime.fromisoformat(exp_iso)
+    if exp_dt.tzinfo is None:
+        exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+    if now >= exp_dt:
+        raise ValueError(f"Agent approval expired at {exp_raw}")
+
+    if str(record.get("execution_id") or "") != str(execution_id):
+        raise ValueError("Agent approval does not match this execution_id")
+
     actual_hash = compute_plan_hash(tool, arguments or {})
-    if not expected_hash or actual_hash != expected_hash:
+    if str(record.get("tool") or "") != str(tool) or actual_hash != str(record.get("args_hash") or ""):
         raise ValueError(
-            f"Agent plan drift blocked: approved tool '{approved_plan.get('tool')}' does not match attempted call '{tool}' with args {arguments}"
+            f"Agent plan drift blocked: approved tool '{record.get('tool')}' does not match attempted call '{tool}' with args {arguments}"
         )

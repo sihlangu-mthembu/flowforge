@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import sys
 from pathlib import Path
@@ -14,7 +15,7 @@ from flowforge.evals import run_workflow_evals
 from flowforge.exporter import export_workflow_to_python
 from flowforge.importer import import_n8n_workflow
 from flowforge.linter import lint_workflow
-from flowforge.ops import create_backup_archive, restore_backup_archive
+from flowforge.ops import create_backup_archive, is_encrypted_backup, restore_backup_archive
 from flowforge.seed import seed_if_empty
 from flowforge.storage import DEFAULT_DB, Store, canonical_workflow_json
 from flowforge.tools import import_workbench_catalog
@@ -175,17 +176,33 @@ def cmd_tools_import_catalog(args: argparse.Namespace) -> int:
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
-    """O: Create a SHA-256 verified zip snapshot of SQLite DB, .vault.key, tools.toml & policies.toml."""
+    """O: Create a backup snapshot (with SHA-256 corruption check). Excludes .vault.key by default."""
     store = Store(Path(args.db) if args.db else DEFAULT_DB)
-    res = create_backup_archive(store, Path(args.output))
+    passphrase: str | None = None
+    if args.include_key:
+        pw1 = getpass.getpass("Enter passphrase to encrypt full backup (with .vault.key): ")
+        pw2 = getpass.getpass("Confirm passphrase: ")
+        if not pw1 or pw1 != pw2:
+            print("Error: passphrase cannot be empty and both entries must match.", file=sys.stderr)
+            return 2
+        passphrase = pw1
+    res = create_backup_archive(store, Path(args.output), include_key=bool(args.include_key), passphrase=passphrase)
     print(json.dumps(res, indent=2))
     return 0
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
-    """O: Verify SHA-256 manifest and restore SQLite DB + .vault.key into target data directory."""
+    """O: Run SHA-256 corruption check and safely restore a FlowForge backup (keeps pre_restore copy)."""
     target_dir = Path(args.data_dir) if args.data_dir else DEFAULT_DB.parent
-    res = restore_backup_archive(Path(args.archive), target_dir)
+    archive_path = Path(args.archive)
+    passphrase: str | None = None
+    if is_encrypted_backup(archive_path):
+        passphrase = getpass.getpass("Enter passphrase to decrypt backup: ")
+    try:
+        res = restore_backup_archive(archive_path, target_dir, passphrase=passphrase, force=bool(args.force))
+    except FileExistsError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(res, indent=2))
     return 0
 
@@ -245,13 +262,15 @@ def main(argv: list[str] | None = None) -> int:
     p_tcat.add_argument("--plugins-dir", default=None, help="Optional target plugins directory")
     p_tcat.set_defaults(func=cmd_tools_import_catalog)
 
-    p_bkp = sub.add_parser("backup", help="Create a verified backup zip of FlowForge DB, vault key & configs")
-    p_bkp.add_argument("output", help="Target backup .zip file path")
+    p_bkp = sub.add_parser("backup", help="Create a backup snapshot (SHA-256 corruption check; excludes .vault.key by default)")
+    p_bkp.add_argument("output", help="Target backup file path")
+    p_bkp.add_argument("--include-key", action="store_true", help="Include .vault.key in a passphrase-encrypted full backup (prompted at terminal)")
     p_bkp.set_defaults(func=cmd_backup)
 
-    p_rst = sub.add_parser("restore", help="Verify and restore a FlowForge backup zip into a data directory")
-    p_rst.add_argument("archive", help="Source backup .zip file path")
+    p_rst = sub.add_parser("restore", help="Check corruption manifest and restore a backup into a data directory")
+    p_rst.add_argument("archive", help="Source backup file path")
     p_rst.add_argument("--data-dir", default=None, help="Target data directory (defaults to ./data)")
+    p_rst.add_argument("--force", action="store_true", help="Allow restoring over existing data (saves a pre_restore_<timestamp> copy first)")
     p_rst.set_defaults(func=cmd_restore)
 
     args = parser.parse_args(argv)

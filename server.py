@@ -138,6 +138,41 @@ async def _resume_consumed_wait(wait_rec: dict[str, Any], resume_data: dict[str,
         applied_edits = resume_data.get("_applied_edits") if isinstance(resume_data.get("_applied_edits"), dict) else {}
         all_votes = resume_data.get("_all_votes") if isinstance(resume_data.get("_all_votes"), list) else []
         approvers_list = [v["approver"] for v in all_votes] or [approver]
+
+        # Security Fix 1: When approving an AI agent action plan, store an HMAC-signed, single-use, expiring
+        # server-side approval record (never trusted from item data).
+        first_wait_item = waiting_items[0] if waiting_items and isinstance(waiting_items[0], dict) else {}
+        agent_plan = first_wait_item.get("agent_plan") if isinstance(first_wait_item.get("agent_plan"), dict) else None
+        signed_plan_token: str | None = None
+        if decision == "approved" and agent_plan and agent_plan.get("tool"):
+            store.create_approved_agent_plan(
+                execution_id=wait_rec["execution_id"],
+                token=wait_rec["token"],
+                tool=str(agent_plan["tool"]),
+                arguments=agent_plan.get("arguments") if isinstance(agent_plan.get("arguments"), dict) else {},
+                rationale=str(agent_plan.get("rationale") or ""),
+                approver=approver,
+            )
+            signed_plan_token = wait_rec["token"]
+
+        paused_node = next((n for n in (wf.get("nodes") or []) if n.get("id") == wait_rec["node_id"]), None)
+        if decision == "approved" and signed_plan_token and paused_node and paused_node.get("type") == "ai_agent":
+            # Re-execute the paused ai_agent node once with the server-side signed plan token!
+            rec = await run_workflow(
+                wf,
+                store.get_secrets_map(),
+                trigger_type=(prior_ex or {}).get("trigger_type", "resume"),
+                store=store,
+                execution_id=wait_rec["execution_id"],
+                retry_from_node_id=wait_rec["node_id"],
+                prior_node_results=prior_results,
+                approved_plan_token=signed_plan_token,
+            )
+            saved = store.save_execution(rec)
+            if saved["status"] == "error":
+                await maybe_trigger_error_workflow(store, wf, saved)
+            return saved
+
         enriched = []
         for it in waiting_items:
             updated_it = dict(it) if isinstance(it, dict) else {"value": it}
@@ -184,6 +219,7 @@ async def _resume_consumed_wait(wait_rec: dict[str, Any], resume_data: dict[str,
             "resume_outputs": resume_outputs,
             "resume_meta": resume_meta,
         },
+        approved_plan_token=signed_plan_token if wait_rec["node_type"] == "human_approval" else None,
     )
     saved = store.save_execution(rec)
     if saved["status"] == "error":
@@ -1053,6 +1089,25 @@ def _render_wait_html(wait_rec: dict[str, Any]) -> str:
     if is_approval and (req_n > 1 or votes):
         vote_banner = f"<p style='color:#fbbf24;font-size:12px;'>Four-Eyes Status: {sum(1 for v in votes if v['decision']=='approved')} / {req_n} distinct approvals received.</p>"
 
+    plan_html = ""
+    if is_approval:
+        first_it = items[0] if items and isinstance(items[0], dict) else {}
+        ap = first_it.get("agent_plan") if isinstance(first_it.get("agent_plan"), dict) else None
+        if ap:
+            ap_tool = html.escape(str(ap.get("tool") or ""))
+            ap_rationale = html.escape(str(ap.get("rationale") or ""))
+            ap_args = html.escape(json.dumps(ap.get("arguments") or {}, indent=2, sort_keys=True))
+            ap_hash = html.escape(str(ap.get("plan_hash") or ""))
+            plan_html = (
+                "<div style='border:1px solid rgba(245,158,11,.6);background:rgba(245,158,11,.08);border-radius:10px;padding:12px;margin-bottom:14px;'>"
+                "<div style='font-size:11px;font-weight:700;color:#fbbf24;text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px;'>Agent Action Plan (Exact Execution Contract)</div>"
+                f"<div style='font-size:13px;margin-bottom:4px;'><strong>Tool:</strong> <code>{ap_tool}</code></div>"
+                f"<div style='font-size:12.5px;color:#e2e8f0;margin-bottom:6px;'><strong>Rationale:</strong> {ap_rationale}</div>"
+                f"<div style='font-size:11.5px;color:#94a3b8;margin-bottom:4px;'><strong>Arguments:</strong></div>"
+                f"<pre style='margin:0 0 6px 0;'>{ap_args}</pre>"
+                f"<div style='font-size:10.5px;color:#94a3b8;'><strong>Plan SHA-256:</strong> <code>{ap_hash}</code></div>"
+                "</div>"
+            )
     edit_html = ""
     if is_approval:
         first_it = items[0] if items and isinstance(items[0], dict) else {}
@@ -1106,7 +1161,7 @@ def _render_wait_html(wait_rec: dict[str, Any]) -> str:
 </style></head><body><div class="card">
   <div class="pill">FlowForge · {"Human Approval" if is_approval else "Wait / Form Resume"}</div>
   <h1>{title}</h1>
-  <p>{summary}</p>{vote_banner}
+  <p>{summary}</p>{vote_banner}{plan_html}
   <pre>{items_pretty}</pre>
   <form method="POST" action="{action}">{fields_html}</form>
 </div></body></html>"""
@@ -1455,7 +1510,7 @@ async def webhook_receiver(wf_id: str, request: Request):
         binaries: dict[str, Any] = {}
         for field_key, val in form.multi_items():
             if hasattr(val, "read") and hasattr(val, "filename"):
-                content = await val.read()
+                content = await _read_upload_capped(val)
                 bmeta = save_binary(
                     pre_ex_id,
                     content,
@@ -1754,6 +1809,31 @@ def hosted_form_page(wf_id: str):
     return HTMLResponse(page)
 
 
+def _max_upload_bytes() -> int:
+    rules = load_policies().get("rules") or {}
+    mb = float(rules.get("max_upload_mb", 25) or 25)
+    return max(1024, int(mb * 1024 * 1024))
+
+
+async def _read_upload_capped(upload_obj: Any, max_bytes: int | None = None) -> bytes:
+    """Read an UploadFile in 64 KB chunks and reject files above max_upload_mb with HTTP 413."""
+    limit = max_bytes if max_bytes is not None else _max_upload_bytes()
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload_obj.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file '{getattr(upload_obj, 'filename', 'upload')}' exceeds maximum size limit ({limit // (1024 * 1024)} MB)",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post("/forms/{wf_id}")
 async def submit_hosted_form(wf_id: str, request: Request):
     """Accept form submission (multipart/form-data with optional files, urlencoded, or JSON) and execute workflow."""
@@ -1778,7 +1858,7 @@ async def submit_hosted_form(wf_id: str, request: Request):
         binaries: dict[str, Any] = {}
         for field_key, val in form.multi_items():
             if hasattr(val, "read") and hasattr(val, "filename"):
-                content = await val.read()
+                content = await _read_upload_capped(val)
                 if content or val.filename:
                     bmeta = save_binary(
                         pre_ex_id,
@@ -2076,13 +2156,22 @@ def instantiate_template_endpoint(tpl_id: str, body: TemplateInstantiateIn):
     return {"workflow": wf, "saved": body.save}
 
 
-# --- Part 4 Model Governance: Prompt Registry (Gated by Workflow Evals) ---
+# --- Part 4 Model Governance: Prompt Registry (Gated by Workflow Evals; Fix 4) ---
 class PromptCreateIn(BaseModel):
     name: str
     system_prompt: str = ""
     user_prompt: str
     eval_workflow_id: str = ""
     min_score: float = 1.0
+    force_unevaluated: bool = False
+    forced_by: str = ""
+
+
+class PromptPublishIn(BaseModel):
+    eval_workflow_id: str = ""
+    min_score: float = 1.0
+    force_unevaluated: bool = False
+    forced_by: str = ""
 
 
 @app.get("/api/prompts")
@@ -2092,10 +2181,15 @@ def list_prompts_endpoint(name: str | None = None):
 
 @app.post("/api/prompts")
 async def publish_prompt_version_endpoint(body: PromptCreateIn):
+    eval_wf = body.eval_workflow_id.strip()
     eval_score: float | None = None
     eval_report: dict[str, Any] | None = None
-    if body.eval_workflow_id.strip():
-        eval_report = await run_workflow_evals(store, body.eval_workflow_id.strip(), min_score=float(body.min_score))
+    status = "draft"
+    unevaluated = False
+    forced_by = ""
+
+    if eval_wf:
+        eval_report = await run_workflow_evals(store, eval_wf, min_score=float(body.min_score))
         eval_score = float(eval_report["score"])
         if not eval_report["gate_passed"]:
             return JSONResponse(
@@ -2105,18 +2199,67 @@ async def publish_prompt_version_endpoint(body: PromptCreateIn):
                 },
                 status_code=422,
             )
+        status = "active"
+    elif body.force_unevaluated:
+        status = "active"
+        unevaluated = True
+        forced_by = (body.forced_by or "local_user").strip()
+
     try:
         saved = store.save_prompt_version(
             body.name,
             body.system_prompt,
             body.user_prompt,
-            eval_workflow_id=body.eval_workflow_id.strip(),
+            eval_workflow_id=eval_wf,
             eval_score=eval_score,
-            status="active",
+            status=status,
+            unevaluated=unevaluated,
+            forced_by=forced_by,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"prompt": saved, "eval_report": eval_report}
+
+
+@app.post("/api/prompts/{prompt_id}/publish")
+async def promote_draft_prompt_endpoint(prompt_id: str, body: PromptPublishIn):
+    existing = store.get_prompt_by_id(prompt_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Prompt version not found")
+    eval_wf = body.eval_workflow_id.strip()
+    eval_score: float | None = None
+    eval_report: dict[str, Any] | None = None
+    unevaluated = False
+    forced_by = ""
+
+    if eval_wf:
+        eval_report = await run_workflow_evals(store, eval_wf, min_score=float(body.min_score))
+        eval_score = float(eval_report["score"])
+        if not eval_report["gate_passed"]:
+            return JSONResponse(
+                {
+                    "detail": f"Prompt publication blocked: eval score {eval_score} < min_score {body.min_score}",
+                    "eval_report": eval_report,
+                },
+                status_code=422,
+            )
+    elif body.force_unevaluated:
+        unevaluated = True
+        forced_by = (body.forced_by or "local_user").strip()
+    else:
+        return JSONResponse(
+            {"detail": "Cannot publish prompt without eval_workflow_id (or explicit force_unevaluated=true)."},
+            status_code=422,
+        )
+
+    promoted = store.promote_prompt_version(
+        prompt_id,
+        eval_workflow_id=eval_wf,
+        eval_score=eval_score,
+        unevaluated=unevaluated,
+        forced_by=forced_by,
+    )
+    return {"prompt": promoted, "eval_report": eval_report}
 
 
 if __name__ == "__main__":

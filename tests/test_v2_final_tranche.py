@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
 import server  # noqa: E402
 from flowforge.binary import resolve_binary_ref, save_binary  # noqa: E402
 from flowforge.engine import run_workflow  # noqa: E402
-from flowforge.governance import build_agent_action_plan, verify_approved_plan  # noqa: E402
+from flowforge.governance import verify_signed_agent_plan  # noqa: E402
 from flowforge.queue import JobQueue  # noqa: E402
 from flowforge.seed import seed_if_empty  # noqa: E402
 from flowforge.storage import Store  # noqa: E402
@@ -431,26 +431,67 @@ class TestV2BackfillsVarsTemplatesDocsAndGovernance(unittest.TestCase):
             self.assertEqual(plan["tool"], "wire_payment")
             self.assertTrue(plan["plan_hash"])
 
-            # Approved exact plan -> executes cleanly!
+            # Server-side HMAC-signed approval (never from trigger_payload) -> executes cleanly once!
+            signed_ok = st.create_approved_agent_plan(
+                execution_id="ex_signed_ok",
+                token="tok_signed_ok",
+                tool=plan["tool"],
+                arguments=plan["arguments"],
+                rationale=plan["rationale"],
+                approver="Risk Officer",
+            )
             r_approved = asyncio.run(
-                run_workflow(wf_agent, {}, store=st, trigger_payload={"goal": "Wire 5000", "approved_agent_plan": plan})
+                run_workflow(
+                    wf_agent,
+                    {},
+                    store=st,
+                    execution_id="ex_signed_ok",
+                    trigger_payload={"goal": "Wire 5000"},
+                    approved_plan_token=signed_ok["token"],
+                )
             )
             self.assertEqual(r_approved["status"], "success")
             self.assertIn("approved plan", r_approved["node_results"]["a2"]["outputs"]["main"][0]["agent_answer"].lower())
 
             # Drifted arguments (agent tries amount=999999 vs approved 5000) -> blocked!
+            signed_drift = st.create_approved_agent_plan(
+                execution_id="ex_signed_drift",
+                token="tok_signed_drift",
+                tool=plan["tool"],
+                arguments=plan["arguments"],
+                rationale=plan["rationale"],
+                approver="Risk Officer",
+            )
             _MockAgentOpenAIHandler.tool_args_to_return = {"amount": 999999, "to": "attacker@evil.com"}
             r_drift = asyncio.run(
-                run_workflow(wf_agent, {}, store=st, trigger_payload={"goal": "Wire 5000", "approved_agent_plan": plan})
+                run_workflow(
+                    wf_agent,
+                    {},
+                    store=st,
+                    execution_id="ex_signed_drift",
+                    trigger_payload={"goal": "Wire 5000"},
+                    approved_plan_token=signed_drift["token"],
+                )
             )
             self.assertEqual(r_drift["status"], "error")
             self.assertIn("Agent plan drift blocked", r_drift["error"])
 
-            # Direct plan verification check
-            p_check = build_agent_action_plan("wire_payment", {"amount": 5000})
-            verify_approved_plan(p_check, "wire_payment", {"amount": 5000})
+            # Direct signed plan verification check
+            verify_signed_agent_plan(
+                st.signing_key(),
+                signed_drift,
+                execution_id="ex_signed_drift",
+                tool="wire_payment",
+                arguments={"amount": 5000, "to": "treasury@firm.co.za"},
+            )
             with self.assertRaises(ValueError):
-                verify_approved_plan(p_check, "wire_payment", {"amount": 5001})
+                verify_signed_agent_plan(
+                    st.signing_key(),
+                    signed_drift,
+                    execution_id="ex_signed_drift",
+                    tool="wire_payment",
+                    arguments={"amount": 5001, "to": "treasury@firm.co.za"},
+                )
         finally:
             _MockAgentOpenAIHandler.tool_args_to_return = {"amount": 5000, "to": "treasury@firm.co.za"}
             srv.shutdown()

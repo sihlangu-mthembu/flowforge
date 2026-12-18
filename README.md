@@ -32,10 +32,11 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
 - **Binary File Pipeline (E7):**
   - Binary files are stored on disk under `data/binary/<execution_id>/` (referenced via `item.binary.data.{file_name, mime_type, size, ref}` and cleaned up automatically when execution history is pruned).
   - Supports multipart file uploads on `/webhook/{id}`, binary HTTP downloads & uploads, **Extract from File** (PDF via `pdfplumber`, XLSX via `openpyxl`, DOCX via `python-docx`, CSV, JSON), **Convert to File** (CSV/XLSX/JSON/text), **Compress / Zip**, and inline preview/download links in the Studio Inspector (`/api/binary/{ref}`).
-- **Allowlisted CLI Tool Bridge (T1):**
-  - `Run Tool (Allowlist)` executes ONLY commands declared in `tools.toml` (no shell expansion, no arbitrary free-text commands) and routes items by the exit-code governance contract: **`0 -> ok`**, **`1 -> warn`**, **`2 -> blocked`**, other/timeout -> `error`.
-- **Unified AI Model Layer & Impact/Cost Telemetry (A1 + T3):**
-  - One provider dropdown across **Ollama (free local)**, **Gemini**, **Anthropic**, **OpenAI**, **Azure OpenAI**, and **OpenAI-compatible** gateways, recording tokens, USD cost, and latency per call into SQLite (`impact_log`) and the **Impact** dashboard modal (`GET /api/impact`).
+- **Allowlisted CLI Tool Bridge & Workbench Adapter (T1 + U1):**
+  - `Run Tool (Allowlist)` executes ONLY commands declared in `tools.toml` (no shell expansion, restricted `env_allow` environment isolation, per-run temp directory with file `inputs` / `outputs` parsed as JSON/CSV/MD/XLSX + binary attachments) and routes items by `0 -> ok`, `1 -> warn`, `2 -> blocked`, missing/unparseable output or timeout -> `error`.
+  - Ships 12 core workbench governance/finance tool entries (`mandate_check`, `data_quality_monitor`, `fee_verifier`, `custodian_recon`, `reporting_kit`, `valuation_review`, `pm_docs`, `invoice_capture`, `extractkit`, `ddq_reader`, `kyc_check`, `meeting_brief`) plus `cli.py tools import-catalog <tools.yaml>` to turn catalog entries into palette nodes.
+- **Unified AI Model Layer, LiteLLM Fallbacks & Cost Telemetry (A1 + U5 + T3):**
+  - Supports **Ollama (free local)**, **LiteLLM / AWS Bedrock (SigV4)**, **Groq**, **Gemini**, **Anthropic**, **OpenAI**, **Azure OpenAI**, and **OpenAI-compatible** gateways, with LiteLLM cost-map pricing + manual override table and per-node `fallback_models` recording the exact `model_used` into SQLite (`impact_log`).
 - **Checked Structured Extraction (A2 — Beyond n8n):**
   - `Structured Extract (Checked)` extracts schema fields + verbatim supporting quotes from text or binary PDF/DOCX files, deterministically verifies quote grounding, normalizes currencies (`"R1,250,000.00"` = `1250000`), checks declared arithmetic rules (`subtotal + vat == total`), retries the model once with exact validation feedback on failure, and routes clean items to **`auto`** and flagged items to **`review`**.
 - **Workflow Version History & Git Sync (E8):**
@@ -61,17 +62,19 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   - Native tool/function calling across Ollama, OpenAI, Anthropic, Gemini, and Azure OpenAI (no brittle ReAct text parsing).
   - Supports built-in safe tools (`python_eval`, `http_get`, `now`), **any FlowForge sub-workflow attached as a tool**, and **auto-discovered MCP server tools**.
   - Persistent SQLite conversation memory keyed by `session_id` (configurable window), step + USD cost budgets, and automatic **Human Approval gating** (pause or route to `approval_required`) whenever the agent invokes a tool with `side_effects: true` (or simulated cleanly in Simulate Mode).
-- **Local Hybrid RAG + Verified Citations (A5):**
-  - `RAG Document Chunker` (heading-aware + PDF page tracking), `RAG Vector Store Index` (SQLite `rag_chunks` with zero-download `local_hash`, `ollama`, or optional `sentence-transformers` `BAAI/bge-small-en-v1.5`), `RAG Hybrid Retriever` (BM25 + dense vector cosine fusion), and `RAG Answer (Cited + Checked)` which deterministically verifies every `[cite:chunk_id]` and quoted passage against retrieved chunks before routing to **`auto`** or **`review`**.
-- **Enterprise Connectors (B3):**
-  - `Microsoft Graph (M365)` (Outlook mail, Teams channel posts, OneDrive list/upload, Excel Online append), `Google Workspace` (Gmail, Drive, Sheets read/append, Calendar), `SFTP / FTP File Transfer` (`sftp`, `ftp`/`ftps`, `local_mirror`), and stateful `Folder Watcher` (SQLite `poll_state` remembers seen files and attaches new/changed files as binary refs) — all OAuth2-ready and Simulate-Mode safe.
+- **Local Hybrid RAG + Verified Citations + 30-Q Eval Gate (A5 + U6):**
+  - `RAG Document Chunker` (heading-aware + PDF page tracking), `RAG Vector Store Index` (auto-selects `sentence-transformers` `BAAI/bge-small-en-v1.5` when installed and attaches an explicit `embedding_warning` when falling back to zero-dependency `local_hash`), `RAG Hybrid Retriever` (BM25 + dense vector cosine fusion), and `RAG Answer (Cited + Checked)` verifying every `[cite:chunk_id]` and quote in code. Includes a 30-question retrieval quality benchmark (`recall@5` + citation pass rate) gated in CI.
+- **Email In / Out & Enterprise Connectors (U3 + B3):**
+  - Inbound **`IMAP Email Trigger`** (seen-UID SQLite state, sender/subject/attachment filters, binary attachments, mark-read/move) and **`Microsoft Graph Mail Trigger (Delta)`** (`@odata.deltaLink` persistence + binary attachments).
+  - Outbound `Send Email (SMTP)` supports `send`/`reply`/`forward` modes preserving `In-Reply-To`/`References` threading headers and building HTML from Markdown.
+  - `Microsoft Graph (M365)`, `Google Workspace`, `SFTP / FTP File Transfer`, and stateful `Folder Watcher` — all OAuth2-ready and Simulate-Mode safe.
 - **OpenAPI 3 Auto-Node Generator (B1), 65+ Node n8n Importer (B5), Workflow Evals (A7) & NL Drafter (A8):**
   - `POST /api/plugins/import-openapi`: turns any OpenAPI 3 spec (URL or JSON) into working FlowForge plugin nodes with auth scheme hints & parameter fields.
   - `POST /api/workflows/import-n8n`: maps **65+ common n8n node types**, converts common `$('Node').item.json` / `$json['k']` expressions, and returns a structured `import_report`.
   - **Workflow Evals (`cli.py eval <id> --min-score 1.0` / `POST /api/workflows/{id}/eval`):** save trigger payloads + field assertions (`equals`, `approx`, `contains`, `exists`) per workflow and gate changes in CI with versioned score history.
   - **✨ Describe-It Draft Generator (`POST /api/workflows/draft` + `✨ Draft` button):** generates an auto-laid-out, schema-validated unsaved draft graph from plain English.
-- **56 Nodes (54 Built-ins + 2 Drop-in Plugins):**
-  - *Triggers (4):* Manual Trigger, Live HTTP Webhook, Schedule Trigger, **Folder Watcher (New/Changed Files)**
+- **58 Nodes (56 Built-ins + 2 Drop-in Plugins):**
+  - *Triggers (6):* Manual Trigger, Live HTTP Webhook, Schedule Trigger, Folder Watcher, **IMAP Email Trigger**, **Microsoft Graph Mail Trigger (Delta)**
   - *Actions (20):* HTTP Request, AI / LLM, **AI Agent (Tools + Memory)**, Structured Extract (Checked), **RAG Document Chunker**, **RAG Vector Store Index**, **RAG Hybrid Retriever**, **RAG Answer (Cited + Checked)**, Respond to Webhook, Notify, Send Email (SMTP), **Microsoft Graph (M365)**, **Google Workspace (Gmail/Drive/Sheets)**, **SFTP / FTP File Transfer**, Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), **MCP Client**
   - *Logic (10):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, Wait / Resume, Human Approval, **Guardrails (PII / Policy)**, No Operation, Stop and Error
   - *Data (20):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, Aggregate, Summarize, Sort, Limit, Remove Duplicates, Rename Keys, Compare Datasets, Date & Time, Crypto / Hash, HTML Extract, XML ↔ JSON, Markdown ↔ HTML, Edit Image (Pillow)

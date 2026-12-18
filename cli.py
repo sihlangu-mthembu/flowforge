@@ -16,6 +16,7 @@ from flowforge.importer import import_n8n_workflow
 from flowforge.linter import lint_workflow
 from flowforge.seed import seed_if_empty
 from flowforge.storage import DEFAULT_DB, Store, canonical_workflow_json
+from flowforge.tools import import_workbench_catalog
 
 
 def _load_store(db: str | None) -> Store:
@@ -163,6 +164,15 @@ def cmd_export_python(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tools_import_catalog(args: argparse.Namespace) -> int:
+    res = import_workbench_catalog(
+        Path(args.catalog),
+        plugins_dir=Path(args.plugins_dir) if args.plugins_dir else None,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="flowforge", description="FlowForge headless workflow CLI")
     parser.add_argument("--db", default=None, help="Path to FlowForge SQLite database")
@@ -210,6 +220,13 @@ def main(argv: list[str] | None = None) -> int:
     p_imp = sub.add_parser("import", help="Import an n8n workflow JSON into SQLite")
     p_imp.add_argument("file", help="Path to n8n .json file")
     p_imp.set_defaults(func=cmd_import)
+
+    p_tools = sub.add_parser("tools", help="Manage allowlisted workbench tools")
+    tools_sub = p_tools.add_subparsers(dest="tools_cmd", required=True)
+    p_tcat = tools_sub.add_parser("import-catalog", help="Import workbench/catalog/tools.yaml into palette nodes")
+    p_tcat.add_argument("catalog", help="Path to tools.yaml or tools.json")
+    p_tcat.add_argument("--plugins-dir", default=None, help="Optional target plugins directory")
+    p_tcat.set_defaults(func=cmd_tools_import_catalog)
 
     args = parser.parse_args(argv)
     return args.func(args)

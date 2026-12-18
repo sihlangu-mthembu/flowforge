@@ -47,8 +47,8 @@ RAG_NODE_SPECS: list[dict[str, Any]] = [
         "description": "Embed chunks (local hash, Ollama, or sentence-transformers BGE) and index into FlowForge SQLite store.",
         "fields": [
             {"name": "collection", "label": "Collection name", "kind": "text", "default": "policies"},
-            {"name": "embedding_provider", "label": "Embedding provider", "kind": "select", "options": ["local_hash", "ollama", "sentence_transformers"], "default": "local_hash"},
-            {"name": "embedding_model", "label": "Embedding model (for ollama / sentence_transformers)", "kind": "text", "default": "BAAI/bge-small-en-v1.5"},
+            {"name": "embedding_provider", "label": "Embedding provider (auto uses BGE when installed, else local_hash with warning)", "kind": "select", "options": ["auto", "local_hash", "ollama", "sentence_transformers"], "default": "auto"},
+            {"name": "embedding_model", "label": "Embedding model (for auto / ollama / sentence_transformers)", "kind": "text", "default": "BAAI/bge-small-en-v1.5"},
             {"name": "ollama_base_url", "label": "Ollama base URL (if provider=ollama)", "kind": "text", "default": "http://127.0.0.1:11434"},
             {"name": "clear_existing", "label": "Clear collection before indexing", "kind": "boolean", "default": False},
         ],
@@ -67,7 +67,7 @@ RAG_NODE_SPECS: list[dict[str, Any]] = [
             {"name": "query", "label": "Query (supports {{ $json.query }})", "kind": "text", "default": "{{ $json.query }}"},
             {"name": "top_k", "label": "Top K chunks", "kind": "number", "default": 4},
             {"name": "alpha", "label": "Vector weight alpha (0=BM25 only, 0.5=hybrid, 1=vector only)", "kind": "number", "default": 0.5},
-            {"name": "embedding_provider", "label": "Embedding provider", "kind": "select", "options": ["local_hash", "ollama", "sentence_transformers"], "default": "local_hash"},
+            {"name": "embedding_provider", "label": "Embedding provider (auto uses BGE when installed)", "kind": "select", "options": ["auto", "local_hash", "ollama", "sentence_transformers"], "default": "auto"},
             {"name": "embedding_model", "label": "Embedding model", "kind": "text", "default": "BAAI/bge-small-en-v1.5"},
             {"name": "ollama_base_url", "label": "Ollama base URL", "kind": "text", "default": "http://127.0.0.1:11434"},
         ],
@@ -125,14 +125,36 @@ def embed_local_hash(text: str, dim: int = 256) -> list[float]:
     return [round(v / norm, 6) for v in vec]
 
 
+def resolve_embedding_provider(requested: str = "auto") -> tuple[str, str | None]:
+    """U6: Automatically select BGE (sentence-transformers) when installed; warn on local_hash fallback."""
+    import importlib.util
+    import os
+
+    prov = (requested or "auto").strip().lower()
+    if prov == "auto":
+        offline_forced = os.getenv("FLOWFORGE_OFFLINE_EMBEDDINGS", "").strip() in ("1", "true", "yes")
+        if not offline_forced and importlib.util.find_spec("sentence_transformers") is not None:
+            return "sentence_transformers", None
+        return (
+            "local_hash",
+            "sentence-transformers not installed; using local_hash fallback embeddings (install sentence-transformers for BAAI/bge-small-en-v1.5).",
+        )
+    if prov == "local_hash":
+        return (
+            "local_hash",
+            "Using local_hash fallback embeddings (switch to auto / sentence_transformers for BAAI/bge-small-en-v1.5).",
+        )
+    return prov, None
+
+
 async def embed_texts(
     texts: list[str],
     *,
-    provider: str = "local_hash",
+    provider: str = "auto",
     model: str = "BAAI/bge-small-en-v1.5",
     ollama_base_url: str = "http://127.0.0.1:11434",
 ) -> list[list[float]]:
-    prov = (provider or "local_hash").strip().lower()
+    prov, _ = resolve_embedding_provider(provider)
     if prov == "local_hash":
         return [embed_local_hash(t) for t in texts]
     if prov == "sentence_transformers":
@@ -358,18 +380,22 @@ async def execute_rag_node(
         if store is None:
             raise RuntimeError("RAG Vector Store Index requires a Store instance")
         collection = str(cfg.get("collection") or "policies").strip()
-        emb_prov = str(cfg.get("embedding_provider") or "local_hash")
+        req_prov = str(cfg.get("embedding_provider") or "auto")
+        eff_prov, emb_warn = resolve_embedding_provider(req_prov)
         emb_model = str(cfg.get("embedding_model") or "BAAI/bge-small-en-v1.5")
         ollama_url = str(cfg.get("ollama_base_url") or "http://127.0.0.1:11434")
         if bool(cfg.get("clear_existing", False)):
             store.delete_rag_collection(collection)
         texts = [f"{it.get('heading', '')}\n{it.get('text', '')}".strip() for it in items]
-        vecs = await embed_texts(texts, provider=emb_prov, model=emb_model, ollama_base_url=ollama_url)
+        vecs = await embed_texts(texts, provider=eff_prov, model=emb_model, ollama_base_url=ollama_url)
         rows = []
         for it, vec in zip(items, vecs):
             rows.append({**it, "vector": vec})
         count = store.upsert_rag_chunks(collection, rows)
-        return {"main": [{"collection": collection, "indexed_chunks": count, "embedding_provider": emb_prov}]}
+        out_rec: dict[str, Any] = {"collection": collection, "indexed_chunks": count, "embedding_provider": eff_prov}
+        if emb_warn:
+            out_rec["embedding_warning"] = emb_warn
+        return {"main": [out_rec]}
 
     if ntype == "rag_retrieve":
         if store is None:
@@ -377,16 +403,20 @@ async def execute_rag_node(
         collection = str(cfg.get("collection") or "policies").strip()
         top_k = int(cfg.get("top_k") or 4)
         alpha = float(cfg.get("alpha") if cfg.get("alpha") is not None else 0.5)
-        emb_prov = str(cfg.get("embedding_provider") or "local_hash")
+        req_prov = str(cfg.get("embedding_provider") or "auto")
+        eff_prov, emb_warn = resolve_embedding_provider(req_prov)
         emb_model = str(cfg.get("embedding_model") or "BAAI/bge-small-en-v1.5")
         ollama_url = str(cfg.get("ollama_base_url") or "http://127.0.0.1:11434")
         stored_chunks = store.list_rag_chunks(collection)
         out = []
         for idx, it in enumerate(items):
             q = str(_res(cfg.get("query", "{{ $json.query }}"), it, idx, "query")).strip()
-            q_vec = (await embed_texts([q], provider=emb_prov, model=emb_model, ollama_base_url=ollama_url))[0]
+            q_vec = (await embed_texts([q], provider=eff_prov, model=emb_model, ollama_base_url=ollama_url))[0]
             hits = hybrid_search(stored_chunks, q, q_vec, top_k=top_k, alpha=alpha)
-            out.append({**it, "query": q, "collection": collection, "retrieved_chunks": hits, "retrieved_count": len(hits)})
+            rec = {**it, "query": q, "collection": collection, "embedding_provider": eff_prov, "retrieved_chunks": hits, "retrieved_count": len(hits)}
+            if emb_warn:
+                rec["embedding_warning"] = emb_warn
+            out.append(rec)
         return {"main": out}
 
     if ntype == "rag_answer":

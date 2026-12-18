@@ -43,7 +43,11 @@ INTEGRATION_NODE_SPECS: list[dict[str, Any]] = [
             {"name": "from_addr", "label": "From email", "kind": "text", "default": "flowforge@localhost"},
             {"name": "to_addr", "label": "To email (supports {{ $json.email }})", "kind": "text", "default": "{{ $json.email }}"},
             {"name": "subject", "label": "Subject", "kind": "text", "default": "FlowForge Report"},
-            {"name": "body", "label": "Body (text or HTML)", "kind": "textarea", "default": "{{ $json.message }}"},
+            {"name": "body", "label": "Body (text, Markdown, or HTML)", "kind": "textarea", "default": "{{ $json.message }}"},
+            {"name": "mode", "label": "Mode (send, reply, or forward)", "kind": "select", "options": ["send", "reply", "forward"], "default": "send"},
+            {"name": "in_reply_to", "label": "In-Reply-To Message-ID (for reply/forward threading)", "kind": "text", "default": ""},
+            {"name": "references", "label": "References header (for reply/forward threading)", "kind": "text", "default": ""},
+            {"name": "markdown_body", "label": "Render body as Markdown -> HTML", "kind": "boolean", "default": False},
             {"name": "attach_binary_property", "label": "Attach binary property (optional, e.g. data)", "kind": "text", "default": ""},
         ],
     },
@@ -298,12 +302,34 @@ async def execute_integration_node(
                 raise ValueError("Send Email (SMTP) requires a non-empty to_addr")
             subject = str(_res(cfg.get("subject", "FlowForge Notification"), it, idx, "subject"))
             body = str(_res(cfg.get("body", ""), it, idx, "body"))
+            mode = str(cfg.get("mode") or "send").lower()
+            in_reply_to = str(_res(cfg.get("in_reply_to", ""), it, idx, "in_reply_to")).strip()
+            references = str(_res(cfg.get("references", ""), it, idx, "references")).strip()
+            md_body = bool(cfg.get("markdown_body", False))
+
+            if mode == "reply" and not subject.lower().startswith("re:"):
+                subject = f"Re: {subject}"
+            elif mode == "forward" and not subject.lower().startswith("fwd:"):
+                subject = f"Fwd: {subject}"
 
             msg = EmailMessage()
             msg["From"] = from_addr
             msg["To"] = to_addr
             msg["Subject"] = subject
-            if "<html" in body.lower() or "<p>" in body.lower():
+            if in_reply_to:
+                msg["In-Reply-To"] = in_reply_to
+                refs_merged = f"{references} {in_reply_to}".strip() if references and in_reply_to not in references else (references or in_reply_to)
+                msg["References"] = refs_merged
+            elif references:
+                msg["References"] = references
+
+            if md_body:
+                from flowforge.email_triggers import markdown_to_html
+
+                html_ver = markdown_to_html(body)
+                msg.set_content(body)
+                msg.add_alternative(html_ver, subtype="html")
+            elif "<html" in body.lower() or "<p>" in body.lower():
                 msg.set_content(re.sub(r"<[^>]+>", "", body))
                 msg.add_alternative(body, subtype="html")
             else:

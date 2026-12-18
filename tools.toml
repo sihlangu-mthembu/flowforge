@@ -1,19 +1,123 @@
-# FlowForge Allowlisted CLI Tools (T1)
-# Security boundary: Run Tool ONLY executes commands declared here (no shell expansion).
-# Exit-code contract: 0 = ok, 1 = warn, 2 = blocked, other = error.
+# FlowForge Allowlisted CLI Tools (T1 + U1 Workbench Bridge)
+# Security boundary: Run Tool ONLY executes commands declared here (no shell expansion, restricted env_allow).
+# Exit-code contract: 0 = ok, 1 = warn, 2 = blocked, other/missing output = error.
 
 [tools.data_quality_monitor]
 description = "Checks portfolio/operations records for missing required fields or negative values (0=ok, 1=warn, 2=blocked)."
-command = ["{python}", "scripts/sample_tools/data_quality_monitor.py", "--input", "{input_json}", "--output", "{output_json}"]
+command = ["{python}", "scripts/sample_tools/data_quality_monitor.py", "--input", "{in.records}", "--output", "{out.report}"]
 cwd = "."
 timeout_s = 30
-output_format = "json"
 side_effects = false
+env_allow = []
+inputs = [{name = "records", from = "items:json"}]
+outputs = [{name = "report", path = "dq_report.json", parse = "json"}]
 
 [tools.mandate_check]
 description = "Checks portfolio weight limits against investment mandate caps (0=ok, 1=warn, 2=blocked)."
-command = ["{python}", "scripts/sample_tools/mandate_check.py", "--input", "{input_json}", "--output", "{output_json}"]
+command = ["{python}", "scripts/sample_tools/mandate_check.py", "--input", "{in.holdings}", "--output", "{out.report}"]
 cwd = "."
 timeout_s = 30
-output_format = "json"
 side_effects = false
+env_allow = []
+inputs = [{name = "holdings", from = "items:json"}]
+outputs = [{name = "report", path = "mandate_report.json", parse = "json"}]
+
+[tools.fee_verifier]
+description = "Verifies manager fee invoices against mandate basis-point fee scales (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "fee_verifier", "--input", "{in.invoice}", "--output", "{out.report}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "invoice", from = "items:json"}]
+outputs = [{name = "report", path = "fee_report.json", parse = "json"}]
+
+[tools.custodian_recon]
+description = "Reconciles internal positions against custodian holdings with tolerances (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "custodian_recon", "--input", "{in.positions}", "--output", "{out.report}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "positions", from = "items:json"}]
+outputs = [{name = "report", path = "recon_report.json", parse = "json"}]
+
+[tools.reporting_kit]
+description = "Assembles monthly client performance packs (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "reporting_kit", "--input", "{in.perf}", "--output", "{out.pack}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "perf", from = "items:json"}]
+outputs = [{name = "pack", path = "client_pack.json", parse = "json"}]
+
+[tools.valuation_review]
+description = "Flags outsized valuation movements between reporting periods (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "valuation_review", "--input", "{in.vals}", "--output", "{out.report}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "vals", from = "items:json"}]
+outputs = [{name = "report", path = "valuation_report.json", parse = "json"}]
+
+[tools.pm_docs]
+description = "Validates private markets capital call and distribution notices for ledger posting (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "pm_docs", "--input", "{in.notice}", "--output", "{out.report}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "notice", from = "items:json"}]
+outputs = [{name = "report", path = "pm_ledger.json", parse = "json"}]
+
+[tools.invoice_capture]
+description = "Checks extracted invoice arithmetic and mandatory fields (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "invoice_capture", "--input", "{in.invoice}", "--output", "{out.report}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "invoice", from = "items:json"}]
+outputs = [{name = "report", path = "invoice_report.json", parse = "json"}]
+
+[tools.extractkit]
+description = "Structured document text extraction & check wrapper (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "extractkit", "--input", "{in.doc}", "--output", "{out.report}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "doc", from = "items:json"}]
+outputs = [{name = "report", path = "extract_report.json", parse = "json"}]
+
+[tools.ddq_reader]
+description = "Parses due diligence questionnaire items against approved answer libraries (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "ddq_reader", "--input", "{in.ddq}", "--output", "{out.report}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "ddq", from = "items:json"}]
+outputs = [{name = "report", path = "ddq_report.json", parse = "json"}]
+
+[tools.kyc_check]
+description = "Checks counterparty FICA status and sanctions screening (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "kyc_check", "--input", "{in.entity}", "--output", "{out.report}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "entity", from = "items:json"}]
+outputs = [{name = "report", path = "kyc_report.json", parse = "json"}]
+
+[tools.meeting_brief]
+description = "Extracts structured briefs and action items from client meeting notes (0=ok, 1=warn, 2=blocked)."
+command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "meeting_brief", "--input", "{in.notes}", "--output", "{out.report}"]
+cwd = "."
+timeout_s = 30
+side_effects = false
+env_allow = []
+inputs = [{name = "notes", from = "items:json"}]
+outputs = [{name = "report", path = "meeting_brief.json", parse = "json"}]

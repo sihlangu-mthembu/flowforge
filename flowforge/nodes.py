@@ -25,17 +25,18 @@ import httpx
 
 from flowforge.agent import execute_ai_agent_node
 from flowforge.binary import resolve_binary_ref, save_binary
+from flowforge.email_triggers import EMAIL_TRIGGER_SPECS, EMAIL_TRIGGER_TYPES, execute_email_trigger_node
 from flowforge.expressions import resolve_value
 from flowforge.extract import verify_extraction
 from flowforge.guardrails import GUARDRAILS_NODE_SPEC, execute_guardrails_node
 from flowforge.integrations import INTEGRATION_NODE_SPECS, INTEGRATION_TYPES, execute_integration_node
-from flowforge.llm import call_llm_unified
+from flowforge.llm import call_llm_unified, call_llm_with_fallbacks
 from flowforge.plugins import load_plugins
 from flowforge.rag import RAG_NODE_SPECS, RAG_TYPES, execute_rag_node
 from flowforge.tools import execute_allowlisted_tool, load_tools_allowlist
 from flowforge.transforms import TRANSFORM_NODE_SPECS, TRANSFORM_TYPES, execute_transform_node
 
-LLM_PROVIDERS = ["ollama", "gemini", "anthropic", "openai", "azure_openai", "openai_compatible"]
+LLM_PROVIDERS = ["ollama", "litellm", "bedrock", "gemini", "anthropic", "openai", "azure_openai", "groq", "openai_compatible"]
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent / "data" / "workspace"
 
@@ -251,6 +252,7 @@ BUILTIN_NODES: list[dict[str, Any]] = [
             {"name": "system_prompt", "label": "System prompt", "kind": "textarea", "default": "You are a concise operations assistant. Respond clearly."},
             {"name": "prompt", "label": "User prompt", "kind": "textarea", "default": "Summarize this event in one sentence: {{ $json }}"},
             {"name": "json_mode", "label": "Parse response as JSON", "kind": "boolean", "default": False},
+            {"name": "fallback_models", "label": "Fallback models (optional, e.g. ollama/llama3.2, anthropic/claude-3-5-haiku)", "kind": "text", "default": ""},
             {"name": "retries", "label": "Retries on 429/503 (0-5)", "kind": "number", "default": 2},
         ],
     },
@@ -621,7 +623,7 @@ BUILTIN_NODES: list[dict[str, Any]] = [
 
 _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
 NODE_CATALOG: list[dict[str, Any]] = (
-    BUILTIN_NODES + [GUARDRAILS_NODE_SPEC] + RAG_NODE_SPECS + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+    BUILTIN_NODES + EMAIL_TRIGGER_SPECS + [GUARDRAILS_NODE_SPEC] + RAG_NODE_SPECS + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
 )
 NODE_BY_TYPE: dict[str, dict[str, Any]] = {n["type"]: n for n in NODE_CATALOG}
 
@@ -630,7 +632,7 @@ def reload_plugins() -> list[dict[str, Any]]:
     global _PLUGIN_SPECS, _PLUGIN_HANDLERS, NODE_CATALOG, NODE_BY_TYPE
     _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
     NODE_CATALOG = (
-        BUILTIN_NODES + [GUARDRAILS_NODE_SPEC] + RAG_NODE_SPECS + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+        BUILTIN_NODES + EMAIL_TRIGGER_SPECS + [GUARDRAILS_NODE_SPEC] + RAG_NODE_SPECS + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
     )
     NODE_BY_TYPE = {n["type"]: n for n in NODE_CATALOG}
     return NODE_CATALOG
@@ -868,6 +870,11 @@ async def execute_node(
     if ntype in TRANSFORM_TYPES:
         return execute_transform_node(
             node, items, node_outputs, secrets, workflow=workflow, execution_id=execution_id
+        )
+
+    if ntype in EMAIL_TRIGGER_TYPES:
+        return await execute_email_trigger_node(
+            node, node_outputs, secrets, store=store, workflow=workflow, execution_id=execution_id
         )
 
     if ntype in RAG_TYPES:
@@ -1139,16 +1146,26 @@ async def execute_node(
             api_key = str(_res(cfg.get("api_key", ""), item, idx, "api_key")).strip()
             sys_prompt = str(_res(cfg.get("system_prompt", ""), item, idx, "system_prompt"))
             user_prompt = str(_res(cfg.get("prompt", ""), item, idx, "prompt"))
-            res_llm = await call_llm_unified(
+            res_llm = await call_llm_with_fallbacks(
                 provider=provider,
                 model=model,
                 user_prompt=user_prompt,
                 system_prompt=sys_prompt,
                 api_key=api_key,
                 base_url=base_url,
+                fallback_models=cfg.get("fallback_models"),
             )
             text = res_llm["text"]
-            rec = {**item, "llm_response": text, "llm_model": model, "llm_provider": provider, "llm_usage": res_llm["usage"]}
+            rec = {
+                **item,
+                "llm_response": text,
+                "llm_model": res_llm["model"],
+                "llm_provider": res_llm["provider"],
+                "model_used": res_llm.get("model_used"),
+                "fallback_used": bool(res_llm.get("fallback_used", False)),
+                "attempted_models": res_llm.get("attempted_models") or [],
+                "llm_usage": res_llm["usage"],
+            }
             if json_mode:
                 cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.I)
                 rec["llm_json"] = json.loads(cleaned)
@@ -1417,6 +1434,7 @@ async def execute_node(
             tool_name,
             items,
             timeout_override=float(timeout_ovr) if timeout_ovr else None,
+            execution_id=execution_id,
         )
         return {port: [res_item]}
 

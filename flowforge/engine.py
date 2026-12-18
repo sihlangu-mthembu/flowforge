@@ -11,7 +11,17 @@ from typing import Any, Awaitable, Callable
 
 from flowforge.nodes import NODE_BY_TYPE, PauseExecution, execute_node
 
-TRIGGER_TYPES = {"manual_trigger", "webhook_trigger", "schedule_trigger", "folder_watcher", "imap_trigger", "ms_graph_mail_trigger"}
+TRIGGER_TYPES = {
+    "manual_trigger",
+    "webhook_trigger",
+    "schedule_trigger",
+    "folder_watcher",
+    "imap_trigger",
+    "ms_graph_mail_trigger",
+    "form_trigger",
+    "chat_trigger",
+    "sql_poll_trigger",
+}
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 DEFAULT_NODE_CONCURRENCY = 8

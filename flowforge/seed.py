@@ -831,3 +831,436 @@ def seed_if_empty(store: Store) -> None:
             ],
         }
     )
+
+    # --- Part 5: Five Flagship Regulated-Finance Workflows (Offline Golden-Run Ready) ---
+    store.save_workflow(
+        {
+            "id": "wf_flagship_manager_fees",
+            "name": "Flagship 1: Manager Fee Invoices (Part 5)",
+            "description": "Checked invoice extraction (quote + arithmetic rules) -> fee-verifier mandate scale check -> accounting ledger stub or four-eyes edit-before-approve review queue + evidence pack.",
+            "active": False,
+            "settings": {
+                "minutes_saved_per_run": 35,
+                "controls": ["fee-verification", "arithmetic-check", "four-eyes", "evidence-pack"],
+            },
+            "nodes": [
+                {
+                    "id": "mf1",
+                    "type": "manual_trigger",
+                    "name": "Inbound Fee Invoice",
+                    "x": 50,
+                    "y": 190,
+                    "config": {
+                        "payload": '{"invoice_id": "INV-2026-041", "vendor": "Alpha Asset Managers", "text": "Invoice INV-2026-041 Q3 2026 | Management Fee: R100,000.00 | VAT (15%): R15,000.00 | Total: R115,000.00", "nav": 200000000, "mandate_bps": 60, "started_by": "ops_analyst"}'
+                    },
+                },
+                {
+                    "id": "mf2",
+                    "type": "structured_extract",
+                    "name": "Checked Fee Extraction",
+                    "x": 320,
+                    "y": 190,
+                    "config": {
+                        "text_source": "{{ $json.text }}",
+                        "schema_fields": '[{"name": "invoice_number", "type": "string", "required": true}, {"name": "fee", "type": "number", "required": true}, {"name": "vat", "type": "number", "required": true}, {"name": "total", "type": "number", "required": true}]',
+                        "arithmetic_rules": "fee + vat == total\nfee * 0.15 == vat",
+                        "retry_on_invalid": True,
+                        "pre_extracted_json": '{"fields": {"invoice_number": "INV-2026-041", "fee": "R100,000.00", "vat": "R15,000.00", "total": "R115,000.00"}, "quotes": {"invoice_number": "Invoice INV-2026-041", "fee": "Management Fee: R100,000.00", "vat": "VAT (15%): R15,000.00", "total": "Total: R115,000.00"}}',
+                    },
+                },
+                {
+                    "id": "mf3",
+                    "type": "set_fields",
+                    "name": "Prepare Fee-Verifier Payload",
+                    "x": 590,
+                    "y": 190,
+                    "config": {
+                        "fields": '{"billed_fee": "{{ $json.fee }}", "nav": "{{ $node[\'Inbound Fee Invoice\'].first().nav }}", "mandate_bps": "{{ $node[\'Inbound Fee Invoice\'].first().mandate_bps }}", "started_by": "{{ $node[\'Inbound Fee Invoice\'].first().started_by }}", "invoice_id": "{{ $json.invoice_number }}"}',
+                        "keep_existing": True,
+                    },
+                },
+                {
+                    "id": "mf4",
+                    "type": "run_tool",
+                    "name": "Mandate Fee-Verifier",
+                    "x": 860,
+                    "y": 190,
+                    "config": {"tool_name": "fee_verifier"},
+                },
+                {
+                    "id": "mf5",
+                    "type": "set_fields",
+                    "name": "Post to Accounting Stub",
+                    "x": 1150,
+                    "y": 95,
+                    "config": {"fields": '{"accounting_status": "POSTED_TO_ACCOUNTING", "evidence_ready": true}', "keep_existing": True},
+                },
+                {
+                    "id": "mf6",
+                    "type": "human_approval",
+                    "name": "Four-Eyes Fee Review",
+                    "x": 1150,
+                    "y": 295,
+                    "config": {
+                        "title": "Manager Fee Variance Review: {{ $json.invoice_id }}",
+                        "summary": "Fee verifier flagged variance; edit or approve with four-eyes sign-off.",
+                        "approver_hint": "Head of Operations & Risk Officer",
+                        "required_approvers": 2,
+                        "started_by": "{{ $json.started_by }}",
+                        "editable_fields": "billed_fee,mandate_bps",
+                    },
+                },
+                {
+                    "id": "mf7",
+                    "type": "set_fields",
+                    "name": "Open Fee Dispute",
+                    "x": 1440,
+                    "y": 330,
+                    "config": {"fields": '{"accounting_status": "FEE_DISPUTE_OPENED"}', "keep_existing": True},
+                },
+            ],
+            "edges": [
+                {"id": "mfe1", "source": "mf1", "sourceHandle": "main", "target": "mf2", "targetHandle": "main"},
+                {"id": "mfe2", "source": "mf2", "sourceHandle": "auto", "target": "mf3", "targetHandle": "main"},
+                {"id": "mfe3", "source": "mf2", "sourceHandle": "review", "target": "mf6", "targetHandle": "main"},
+                {"id": "mfe4", "source": "mf3", "sourceHandle": "main", "target": "mf4", "targetHandle": "main"},
+                {"id": "mfe5", "source": "mf4", "sourceHandle": "ok", "target": "mf5", "targetHandle": "main"},
+                {"id": "mfe6", "source": "mf4", "sourceHandle": "warn", "target": "mf6", "targetHandle": "main"},
+                {"id": "mfe7", "source": "mf4", "sourceHandle": "blocked", "target": "mf6", "targetHandle": "main"},
+                {"id": "mfe8", "source": "mf6", "sourceHandle": "approved", "target": "mf5", "targetHandle": "main"},
+                {"id": "mfe9", "source": "mf6", "sourceHandle": "rejected", "target": "mf7", "targetHandle": "main"},
+            ],
+        }
+    )
+
+    store.save_workflow(
+        {
+            "id": "wf_flagship_custodian_recon",
+            "name": "Flagship 2: Custodian Reconciliation (Part 5)",
+            "description": "Business-Day-1 custodian vs internal position reconciliation with per-column tolerances, SQLite break ageing across runs, and escalation after 5 days.",
+            "active": False,
+            "settings": {
+                "minutes_saved_per_run": 45,
+                "controls": ["reconciliation", "break-ageing", "escalation-sla", "business-calendar"],
+            },
+            "nodes": [
+                {
+                    "id": "cr1",
+                    "type": "manual_trigger",
+                    "name": "BD1 Custodian Feed",
+                    "x": 50,
+                    "y": 200,
+                    "config": {
+                        "payload": '{"as_of": "2026-09-01", "internal": [{"isin": "ZAE000015889", "qty": 1000, "price": 120.5}, {"isin": "ZAE000066554", "qty": 500, "price": 84.0}], "custodian": [{"isin": "ZAE000015889", "qty": 1000, "price": 120.55}, {"isin": "ZAE000066554", "qty": 475, "price": 84.0}]}'
+                    },
+                },
+                {
+                    "id": "cr2",
+                    "type": "reconcile_datasets",
+                    "name": "Reconcile Positions",
+                    "x": 340,
+                    "y": 200,
+                    "config": {
+                        "dataset_a": "{{ $json.internal }}",
+                        "dataset_b": "{{ $json.custodian }}",
+                        "key_field": "isin",
+                        "compare_fields": "qty,price",
+                        "tolerances": '{"qty": {"abs": 0.01}, "price": {"rel": 0.002}}',
+                        "default_abs_tol": 0.01,
+                        "default_rel_tol": 0.0,
+                        "escalate_after_days": 5,
+                        "recon_scope": "flagship_custodian_recon",
+                    },
+                },
+                {
+                    "id": "cr3",
+                    "type": "set_fields",
+                    "name": "Record Matched Positions",
+                    "x": 660,
+                    "y": 75,
+                    "config": {"fields": '{"recon_route": "RECON_CLEAN_MATCHED"}', "keep_existing": True},
+                },
+                {
+                    "id": "cr4",
+                    "type": "set_fields",
+                    "name": "Log Break & Queue Teams Card",
+                    "x": 660,
+                    "y": 205,
+                    "config": {"fields": '{"recon_route": "RECON_BREAK_LOGGED"}', "keep_existing": True},
+                },
+                {
+                    "id": "cr5",
+                    "type": "set_fields",
+                    "name": "Escalate Aged Break (>5d)",
+                    "x": 660,
+                    "y": 335,
+                    "config": {"fields": '{"recon_route": "RECON_ESCALATED_OVER_5D"}', "keep_existing": True},
+                },
+            ],
+            "edges": [
+                {"id": "cre1", "source": "cr1", "sourceHandle": "main", "target": "cr2", "targetHandle": "main"},
+                {"id": "cre2", "source": "cr2", "sourceHandle": "matched", "target": "cr3", "targetHandle": "main"},
+                {"id": "cre3", "source": "cr2", "sourceHandle": "breaks", "target": "cr4", "targetHandle": "main"},
+                {"id": "cre4", "source": "cr2", "sourceHandle": "escalated", "target": "cr5", "targetHandle": "main"},
+            ],
+        }
+    )
+
+    store.save_workflow(
+        {
+            "id": "wf_flagship_month_end_pack",
+            "name": "Flagship 3: Month-End Client Pack (Part 5)",
+            "description": "Business-Day-3 performance validation gate -> reporting-kit -> commentary number-check against source table -> verified SharePoint release & value meter.",
+            "active": False,
+            "settings": {
+                "minutes_saved_per_run": 60,
+                "controls": ["completeness-check", "number-check", "value-meter", "business-calendar"],
+            },
+            "nodes": [
+                {
+                    "id": "me1",
+                    "type": "manual_trigger",
+                    "name": "Month-End Performance Data",
+                    "x": 50,
+                    "y": 195,
+                    "config": {
+                        "payload": '{"fund": "Balanced Mandate", "return_pct": 4.25, "benchmark_pct": 3.8, "commentary": "Balanced Mandate delivered 4.25% versus the 3.80% benchmark in Q3.", "metrics": [{"fund": "Balanced Mandate", "return_pct": 4.25, "benchmark_pct": 3.8}]}'
+                    },
+                },
+                {
+                    "id": "me2",
+                    "type": "validate_data",
+                    "name": "Data Validation Gate",
+                    "x": 320,
+                    "y": 195,
+                    "config": {
+                        "schema": '{"fund": {"type": "string", "required": true}, "return_pct": {"type": "number", "required": true, "min": -50, "max": 100}}',
+                        "fail_on_empty": True,
+                    },
+                },
+                {
+                    "id": "me3",
+                    "type": "run_tool",
+                    "name": "Reporting-Kit Pack Builder",
+                    "x": 590,
+                    "y": 140,
+                    "config": {"tool_name": "reporting_kit"},
+                },
+                {
+                    "id": "me4",
+                    "type": "number_check",
+                    "name": "Commentary Number-Check",
+                    "x": 860,
+                    "y": 140,
+                    "config": {
+                        "text_field": "{{ $node['Month-End Performance Data'].first().commentary }}",
+                        "source_table": "{{ $node['Month-End Performance Data'].first().metrics }}",
+                        "tolerance_rel": 0.0001,
+                        "tolerance_abs": 0.01,
+                    },
+                },
+                {
+                    "id": "me5",
+                    "type": "set_fields",
+                    "name": "Release Verified Client Pack",
+                    "x": 1150,
+                    "y": 90,
+                    "config": {"fields": '{"pack_status": "CLIENT_PACK_VERIFIED_READY", "sharepoint_ready": true}', "keep_existing": True},
+                },
+                {
+                    "id": "me6",
+                    "type": "set_fields",
+                    "name": "Hold Pack for Review",
+                    "x": 1150,
+                    "y": 290,
+                    "config": {"fields": '{"pack_status": "CLIENT_PACK_HELD_FOR_REVIEW"}', "keep_existing": True},
+                },
+            ],
+            "edges": [
+                {"id": "mee1", "source": "me1", "sourceHandle": "main", "target": "me2", "targetHandle": "main"},
+                {"id": "mee2", "source": "me2", "sourceHandle": "valid", "target": "me3", "targetHandle": "main"},
+                {"id": "mee3", "source": "me2", "sourceHandle": "invalid", "target": "me6", "targetHandle": "main"},
+                {"id": "mee4", "source": "me3", "sourceHandle": "ok", "target": "me4", "targetHandle": "main"},
+                {"id": "mee5", "source": "me3", "sourceHandle": "warn", "target": "me6", "targetHandle": "main"},
+                {"id": "mee6", "source": "me4", "sourceHandle": "auto", "target": "me5", "targetHandle": "main"},
+                {"id": "mee7", "source": "me4", "sourceHandle": "review", "target": "me6", "targetHandle": "main"},
+            ],
+        }
+    )
+
+    store.save_workflow(
+        {
+            "id": "wf_flagship_ddq_response",
+            "name": "Flagship 4: DDQ Response (Part 5)",
+            "description": "Inbound DDQ -> ddq-reader against approved answer library -> edit-before-approve consultant review queue -> approved draft returned & library updated.",
+            "active": False,
+            "settings": {
+                "minutes_saved_per_run": 90,
+                "controls": ["citation-check", "human-review", "edit-before-approve"],
+            },
+            "nodes": [
+                {
+                    "id": "dq1",
+                    "type": "manual_trigger",
+                    "name": "Inbound Client DDQ",
+                    "x": 50,
+                    "y": 195,
+                    "config": {
+                        "payload": '{"client": "ABC Pension Fund", "started_by": "rfp_analyst", "questions": ["What is the single issuer exposure limit?", "Describe T+1 liquidity buffers."]}'
+                    },
+                },
+                {
+                    "id": "dq2",
+                    "type": "run_tool",
+                    "name": "DDQ-Reader Library Match",
+                    "x": 330,
+                    "y": 195,
+                    "config": {"tool_name": "ddq_reader"},
+                },
+                {
+                    "id": "dq3",
+                    "type": "set_fields",
+                    "name": "Assemble Editable DDQ Draft",
+                    "x": 610,
+                    "y": 140,
+                    "config": {
+                        "fields": '{"draft_answer": "Single issuer exposure capped at 10% NAV; minimum 5% overnight T+1 liquidity.", "client": "{{ $node[\'Inbound Client DDQ\'].first().client }}", "started_by": "{{ $node[\'Inbound Client DDQ\'].first().started_by }}"}',
+                        "keep_existing": True,
+                    },
+                },
+                {
+                    "id": "dq4",
+                    "type": "human_approval",
+                    "name": "Consultant Edit & Approve",
+                    "x": 890,
+                    "y": 140,
+                    "config": {
+                        "title": "DDQ Review: {{ $json.client }}",
+                        "summary": "Review and edit drafted DDQ responses next to their matched library answers.",
+                        "approver_hint": "Investment Consultant",
+                        "required_approvers": 1,
+                        "started_by": "{{ $json.started_by }}",
+                        "editable_fields": "draft_answer",
+                    },
+                },
+                {
+                    "id": "dq5",
+                    "type": "set_fields",
+                    "name": "Emit Approved DDQ Draft",
+                    "x": 1190,
+                    "y": 90,
+                    "config": {"fields": '{"ddq_status": "DDQ_APPROVED_DRAFT_READY", "library_synced": true}', "keep_existing": True},
+                },
+                {
+                    "id": "dq6",
+                    "type": "set_fields",
+                    "name": "Return to SME Queue",
+                    "x": 1190,
+                    "y": 285,
+                    "config": {"fields": '{"ddq_status": "DDQ_REQUIRES_SME_REVISION"}', "keep_existing": True},
+                },
+            ],
+            "edges": [
+                {"id": "dqe1", "source": "dq1", "sourceHandle": "main", "target": "dq2", "targetHandle": "main"},
+                {"id": "dqe2", "source": "dq2", "sourceHandle": "ok", "target": "dq3", "targetHandle": "main"},
+                {"id": "dqe3", "source": "dq2", "sourceHandle": "warn", "target": "dq6", "targetHandle": "main"},
+                {"id": "dqe4", "source": "dq3", "sourceHandle": "main", "target": "dq4", "targetHandle": "main"},
+                {"id": "dqe5", "source": "dq4", "sourceHandle": "approved", "target": "dq5", "targetHandle": "main"},
+                {"id": "dqe6", "source": "dq4", "sourceHandle": "rejected", "target": "dq6", "targetHandle": "main"},
+            ],
+        }
+    )
+
+    store.save_workflow(
+        {
+            "id": "wf_flagship_capital_call",
+            "name": "Flagship 5: Capital Call Notice (Part 5)",
+            "description": "Inbound capital call notice -> checked extraction -> pm-docs ledger post -> treasury alert if due within 10 business days + evidence pack.",
+            "active": False,
+            "settings": {
+                "minutes_saved_per_run": 40,
+                "controls": ["arithmetic-check", "ledger-posting", "treasury-sla", "evidence-pack"],
+            },
+            "nodes": [
+                {
+                    "id": "cc1",
+                    "type": "manual_trigger",
+                    "name": "Capital Call Notice",
+                    "x": 50,
+                    "y": 195,
+                    "config": {
+                        "payload": '{"doc_type": "capital_call", "text": "Capital Call Notice: Fund PE-IV calls R2,500,000.00 due in 7 business days.", "due_business_days": 7}'
+                    },
+                },
+                {
+                    "id": "cc2",
+                    "type": "structured_extract",
+                    "name": "Checked Notice Extraction",
+                    "x": 320,
+                    "y": 195,
+                    "config": {
+                        "text_source": "{{ $json.text }}",
+                        "schema_fields": '[{"name": "fund", "type": "string", "required": true}, {"name": "amount", "type": "number", "required": true}, {"name": "due_business_days", "type": "number", "required": true}]',
+                        "arithmetic_rules": "",
+                        "retry_on_invalid": True,
+                        "pre_extracted_json": '{"fields": {"fund": "PE-IV", "amount": "R2,500,000.00", "due_business_days": "7"}, "quotes": {"fund": "Fund PE-IV", "amount": "R2,500,000.00", "due_business_days": "7 business days"}}',
+                    },
+                },
+                {
+                    "id": "cc3",
+                    "type": "set_fields",
+                    "name": "Prepare PM-Docs Ledger Entry",
+                    "x": 590,
+                    "y": 140,
+                    "config": {
+                        "fields": '{"doc_type": "{{ $node[\'Capital Call Notice\'].first().doc_type }}"}',
+                        "keep_existing": True,
+                    },
+                },
+                {
+                    "id": "cc4",
+                    "type": "run_tool",
+                    "name": "PM-Docs Ledger Post",
+                    "x": 860,
+                    "y": 140,
+                    "config": {"tool_name": "pm_docs"},
+                },
+                {
+                    "id": "cc5",
+                    "type": "if_branch",
+                    "name": "Due Within 10 Business Days?",
+                    "x": 1130,
+                    "y": 140,
+                    "config": {
+                        "left": "{{ $node['Capital Call Notice'].first().due_business_days }}",
+                        "operator": "lt",
+                        "right": "10",
+                    },
+                },
+                {
+                    "id": "cc6",
+                    "type": "set_fields",
+                    "name": "Treasury Urgent Alert",
+                    "x": 1410,
+                    "y": 75,
+                    "config": {"fields": '{"treasury_route": "TREASURY_URGENT_ALERT", "cash_flow_refreshed": true, "evidence_ready": true}', "keep_existing": True},
+                },
+                {
+                    "id": "cc7",
+                    "type": "set_fields",
+                    "name": "Standard Cash-Flow Schedule",
+                    "x": 1410,
+                    "y": 235,
+                    "config": {"fields": '{"treasury_route": "TREASURY_STANDARD_SCHEDULE", "cash_flow_refreshed": true, "evidence_ready": true}', "keep_existing": True},
+                },
+            ],
+            "edges": [
+                {"id": "cce1", "source": "cc1", "sourceHandle": "main", "target": "cc2", "targetHandle": "main"},
+                {"id": "cce2", "source": "cc2", "sourceHandle": "auto", "target": "cc3", "targetHandle": "main"},
+                {"id": "cce3", "source": "cc3", "sourceHandle": "main", "target": "cc4", "targetHandle": "main"},
+                {"id": "cce4", "source": "cc4", "sourceHandle": "ok", "target": "cc5", "targetHandle": "main"},
+                {"id": "cce5", "source": "cc5", "sourceHandle": "true", "target": "cc6", "targetHandle": "main"},
+                {"id": "cce6", "source": "cc5", "sourceHandle": "false", "target": "cc7", "targetHandle": "main"},
+            ],
+        }
+    )

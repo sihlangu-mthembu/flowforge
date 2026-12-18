@@ -248,12 +248,17 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
             seed_if_empty(server.store)
             try:
                 with local_test_client() as client:
-                    # 59 built-ins + 2 drop-in plugins = 61 nodes
+                    # 64 built-ins + 2 drop-in plugins = 66 nodes
                     r = client.get("/api/nodes")
                     self.assertEqual(r.status_code, 200)
                     nodes = r.json()["nodes"]
-                    self.assertEqual(len(nodes), 61)
+                    self.assertEqual(len(nodes), 66)
                     node_types = {n["type"] for n in nodes}
+                    self.assertIn("form_trigger", node_types)
+                    self.assertIn("chat_trigger", node_types)
+                    self.assertIn("sql_poll_trigger", node_types)
+                    self.assertIn("validate_data", node_types)
+                    self.assertIn("public_finance_data", node_types)
                     self.assertIn("reconcile_datasets", node_types)
                     self.assertIn("number_check", node_types)
                     self.assertIn("parallel_map", node_types)
@@ -275,8 +280,8 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
                     self.assertIn("plugin_rss_feed", node_types)
 
                     # Health + Plugin hot-reload
-                    self.assertEqual(client.get("/api/health").json()["nodes"], 61)
-                    self.assertEqual(client.post("/api/plugins/reload", json={}).json()["count"], 61)
+                    self.assertEqual(client.get("/api/health").json()["nodes"], 66)
+                    self.assertEqual(client.post("/api/plugins/reload", json={}).json()["count"], 66)
 
                     # Typed Credentials CRUD + Header Injection (Bearer, Basic, API Key)
                     c1 = client.post("/api/credentials", json={"name": "Stripe", "kind": "bearer", "data": {"token": "tok_live_999"}})

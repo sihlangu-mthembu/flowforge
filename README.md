@@ -84,13 +84,19 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   - **Number-Check Node (`number_check`):** Traces every quantitative figure in text (e.g., AI commentary) against a source table within tolerance, routing clean commentary to `auto` and unmatched figures to `review`.
   - **Auditor Evidence Pack Zip (`GET /api/executions/{id}/evidence-pack`):** One self-contained `.zip` containing `manifest.json` (SHA-256 checksums), `inputs_outputs.json`, `node_results.json`, `approvals.json`, `audit_chain_verification.json`, `workflow_version.json`, and `run_narrative.txt`.
   - **Policy-as-Code (`policies.toml`):** Enforced on save & run (`422` on violation) for plaintext secrets, unapproved AI outbound sends, guardrails-before-LLM, host allowlists, and public webhook justification — unless an active time-bound exception (`expires_at`) is recorded.
-- **61 Nodes (59 Built-ins + 2 Drop-in Plugins):**
-  - *Triggers (6):* Manual Trigger, Live HTTP Webhook, Schedule Trigger (Cron + SA Business Calendar), Folder Watcher, IMAP Email Trigger, Microsoft Graph Mail Trigger (Delta)
-  - *Actions (20):* HTTP Request, AI / LLM, AI Agent (Tools + Memory), Structured Extract (Checked), RAG Document Chunker, RAG Vector Store Index, RAG Hybrid Retriever, RAG Answer (Cited + Checked), Respond to Webhook, Notify, Send Email (SMTP), Microsoft Graph (M365), Google Workspace (Gmail/Drive/Sheets), SFTP / FTP File Transfer, Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), MCP Client
+- **Hosted Triggers, Data Validation Gate, Public Finance Data & Operations (T / D / C3 / O):**
+  - **Hosted Form Trigger (`/forms/{id}`) & Chat Trigger (`/chat/{id}` + `/api/chat/{id}`):** Local dark-amber form UI (text, number, date, dropdown, multipart file upload) and session-memory chat UI, both behind the `Host`/`Origin` guard.
+  - **SQL New-Rows Watermark Trigger (`sql_poll_trigger`):** Persists monotonic watermarks in SQLite `poll_state` so only newly inserted/updated rows trigger runs.
+  - **Data Validation Gate (`validate_data`):** Deterministic per-column schema validation (`type`, `required`, `min`, `max`, `regex`, `unique`) routing clean rows to `valid` and failures with per-row reasons to `invalid` (failing safe on empty input).
+  - **Public Finance Data (`public_finance_data`):** Reference rates & macro indicators from SARB, ECB, World Bank, and FRED stamping `data_source`, `series`, and `retrieved_at` on every item.
+  - **Operations Metrics, Control Register, Opportunity Tracker CSV & Backup/Restore:** `GET /metrics` & `GET /api/metrics` (p50/p95 latency, runs, failures, hours saved, AI cost, control tags), `GET /api/metrics/opportunity-tracker.csv`, plus SHA-256 verified `cli.py backup <out.zip>` & `cli.py restore <in.zip>` snapshotting SQLite + `.vault.key` + configs.
+- **66 Nodes (64 Built-ins + 2 Drop-in Plugins):**
+  - *Triggers (9):* Manual Trigger, Live HTTP Webhook, Schedule Trigger (Cron + SA Business Calendar), Form Trigger (Hosted UI), Chat Trigger (Hosted UI), SQL New-Rows Trigger (Watermark), Folder Watcher, IMAP Email Trigger, Microsoft Graph Mail Trigger (Delta)
+  - *Actions (21):* HTTP Request, AI / LLM, AI Agent (Tools + Memory), Structured Extract (Checked), RAG Document Chunker, RAG Vector Store Index, RAG Hybrid Retriever, RAG Answer (Cited + Checked), Respond to Webhook, Notify, Send Email (SMTP), Microsoft Graph (M365), Google Workspace (Gmail/Drive/Sheets), SFTP / FTP File Transfer, Public Finance Data (SARB/ECB/WB/FRED), Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), MCP Client
   - *Logic (12):* If Branch, Switch, Execute Sub-Workflow, Parallel Map (Sub-Workflow), Loop / Paginate (Concurrent Batches), Delay, Wait / Resume, Human Approval (Four-Eyes), Guardrails (PII / Policy), **Number-Check (Commentary vs Table)**, No Operation, Stop and Error
-  - *Data (21):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, Aggregate, Summarize, Sort, Limit, Remove Duplicates, Rename Keys, Compare Datasets, **Reconcile Datasets (Tolerances + Ageing)**, Date & Time, Crypto / Hash, HTML Extract, XML ↔ JSON, Markdown ↔ HTML, Edit Image (Pillow)
+  - *Data (22):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, Aggregate, Summarize, Sort, Limit, Remove Duplicates, Rename Keys, Compare Datasets, **Reconcile Datasets (Tolerances + Ageing)**, **Data Validation Gate**, Date & Time, Crypto / Hash, HTML Extract, XML ↔ JSON, Markdown ↔ HTML, Edit Image (Pillow)
   - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build
-- **13 Seeded Starter Workflows** (including *POPIA Guardrails (A6)* and *Local Hybrid RAG: Policy Q&A + Citation Gate (A5)*).
+- **18 Seeded Workflows** — including **5 Flagship Regulated-Finance Workflows (Part 5)** runnable 100% offline with golden-run tests: *Manager Fee Invoices*, *Custodian Reconciliation*, *Month-End Client Pack*, *DDQ Response*, and *Capital Call Notice*.
 
 ## Quickstart (Local Python)
 
@@ -118,6 +124,8 @@ Open **`http://localhost:8600`** and click **▶ Run** (or `Ctrl+Enter`).
 & ".\.venv\Scripts\python.exe" cli.py export-all ./workflows
 & ".\.venv\Scripts\python.exe" cli.py import-all ./workflows
 & ".\.venv\Scripts\python.exe" cli.py import my_n8n_export.json
+& ".\.venv\Scripts\python.exe" cli.py backup ./flowforge-backup.zip
+& ".\.venv\Scripts\python.exe" cli.py restore ./flowforge-backup.zip --data-dir ./data_restored
 
 # Or launch locally via Docker (bound to 127.0.0.1:8600 only)
 docker compose up -d
@@ -134,7 +142,7 @@ docker compose up -d
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
 - **Optional heavyweight extras not bundled by default:** Installing `sentence-transformers` enables neural `BAAI/bge-small-en-v1.5` embeddings for RAG (defaults to zero-dependency `local_hash` + BM25 hybrid or Ollama embeddings); installing `paramiko` enables SSH SFTP transport (`ftp`/`ftps`/`local_mirror` work out of the box).
-- **GitHub Actions CI:** Automated Python 3.11–3.13 matrix runs the full 89-test offline suite, `cli.py lint`, and `cli.py verify` on every push and PR via `.github/workflows/ci.yml`.
+- **GitHub Actions CI:** Automated Python 3.11–3.13 matrix runs the full 116-test offline suite (including the 30-question retrieval eval gate and all 5 flagship golden runs), `cli.py lint`, and `cli.py verify` on every push and PR via `.github/workflows/ci.yml`.
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

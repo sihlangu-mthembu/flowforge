@@ -41,6 +41,7 @@ from flowforge.linter import lint_workflow
 from flowforge.mcp_authoring import MCP_AUTHORING_TOOL_NAMES, MCP_AUTHORING_TOOL_SPECS, handle_mcp_authoring_tool
 from flowforge.narrative import build_run_narrative
 from flowforge.openapi_gen import generate_openapi_nodes, load_openapi_spec
+from flowforge.ops import compute_operations_metrics, export_opportunity_tracker_csv
 from flowforge.policy import evaluate_policies, load_policies
 from flowforge.queue import JobQueue
 from flowforge.schemas import build_node_json_schema, render_nodes_docs_html
@@ -1682,6 +1683,271 @@ async def mcp_server_endpoint(request: Request):
         }
 
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+# --- Part 3 (T): Hosted Form Trigger UI & Submission Endpoint ---
+@app.get("/forms/{wf_id}", response_class=HTMLResponse)
+def hosted_form_page(wf_id: str):
+    """Render a hosted dark-amber local HTML form from the workflow's form_trigger node."""
+    wf = store.get_workflow(wf_id)
+    if not wf:
+        return HTMLResponse("<h2>Form workflow not found</h2>", status_code=404)
+    trig = next((n for n in (wf.get("nodes") or []) if n.get("type") == "form_trigger"), None)
+    if not trig:
+        return HTMLResponse("<h2>This workflow has no Form Trigger node</h2>", status_code=400)
+    cfg = trig.get("config") or {}
+    title = html.escape(str(cfg.get("title") or wf.get("name") or "Submit Form"))
+    desc = html.escape(str(cfg.get("description") or ""))
+    raw_fields = cfg.get("fields") or "[]"
+    try:
+        fields = json.loads(raw_fields) if isinstance(raw_fields, str) else list(raw_fields)
+    except Exception:
+        fields = []
+
+    inputs_html: list[str] = []
+    for f in fields:
+        if not isinstance(f, dict):
+            continue
+        fname = html.escape(str(f.get("name") or "field"))
+        flabel = html.escape(str(f.get("label") or fname))
+        ftype = str(f.get("type") or "text").lower()
+        req = "required" if f.get("required") else ""
+        if ftype in ("select", "dropdown"):
+            opts = "".join(
+                f"<option value='{html.escape(str(o))}'>{html.escape(str(o))}</option>"
+                for o in (f.get("options") or [])
+            )
+            ctrl = f"<select name='{fname}' {req} style='width:100%;padding:9px;border-radius:8px;background:#0b1220;color:#f1f5f9;border:1px solid #334155;'>{opts}</select>"
+        elif ftype == "file":
+            ctrl = f"<input type='file' name='{fname}' {req} style='width:100%;padding:8px;border-radius:8px;background:#0b1220;color:#cbd5e1;border:1px solid #334155;'/>"
+        else:
+            html_type = ftype if ftype in ("text", "number", "date", "email") else "text"
+            step_attr = "step='any'" if html_type == "number" else ""
+            ctrl = f"<input type='{html_type}' name='{fname}' {step_attr} {req} style='width:100%;padding:9px;border-radius:8px;background:#0b1220;color:#f1f5f9;border:1px solid #334155;box-sizing:border-box;'/>"
+        inputs_html.append(
+            f"<div style='margin-bottom:14px;'><label style='display:block;font-size:12px;color:#cbd5e1;margin-bottom:5px;font-weight:600;'>{flabel}</label>{ctrl}</div>"
+        )
+
+    fields_block = "".join(inputs_html) or "<p style='color:#94a3b8;'>No fields configured.</p>"
+    page = (
+        "<!doctype html><html><head><meta charset='utf-8'/>"
+        f"<title>{title} — FlowForge Form</title></head>"
+        "<body style='margin:0;background:#090d16;color:#f1f5f9;font-family:Inter,system-ui,sans-serif;padding:36px 20px;'>"
+        "<div style='max-width:560px;margin:0 auto;background:#111827;border:1px solid #1f2937;border-radius:14px;padding:28px;'>"
+        "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;'>"
+        "<span style='color:#fbbf24;font-weight:700;font-size:12px;letter-spacing:.08em;text-transform:uppercase;'>FlowForge Form Trigger</span>"
+        "<a href='/' style='color:#94a3b8;font-size:12px;text-decoration:none;'>← Studio</a></div>"
+        f"<h1 style='margin:0 0 8px 0;font-size:22px;'>{title}</h1>"
+        f"<p style='margin:0 0 20px 0;color:#94a3b8;font-size:13px;'>{desc}</p>"
+        f"<form method='post' action='/forms/{html.escape(wf_id)}' enctype='multipart/form-data'>"
+        f"{fields_block}"
+        "<button type='submit' style='width:100%;padding:11px;border:none;border-radius:8px;background:#f59e0b;color:#090d16;font-weight:700;cursor:pointer;font-size:14px;'>Submit & Run Workflow</button>"
+        "</form></div></body></html>"
+    )
+    return HTMLResponse(page)
+
+
+@app.post("/forms/{wf_id}")
+async def submit_hosted_form(wf_id: str, request: Request):
+    """Accept form submission (multipart/form-data with optional files, urlencoded, or JSON) and execute workflow."""
+    wf = store.get_workflow(wf_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    trig = next((n for n in (wf.get("nodes") or []) if n.get("type") == "form_trigger"), None)
+    if not trig:
+        raise HTTPException(status_code=400, detail="Workflow has no form_trigger node")
+    val_errs = validate_workflow(wf, for_run=True)
+    if val_errs:
+        return JSONResponse({"detail": "Workflow validation failed", "errors": val_errs}, status_code=422)
+
+    pre_ex_id = f"ex_{uuid.uuid4().hex[:10]}"
+    ctype = (request.headers.get("content-type") or "").lower()
+    payload: dict[str, Any] = {}
+    if "application/json" in ctype:
+        body = await request.json()
+        payload = body if isinstance(body, dict) else {"value": body}
+    else:
+        form = await request.form()
+        binaries: dict[str, Any] = {}
+        for field_key, val in form.multi_items():
+            if hasattr(val, "read") and hasattr(val, "filename"):
+                content = await val.read()
+                if content or val.filename:
+                    bmeta = save_binary(
+                        pre_ex_id,
+                        content,
+                        val.filename or f"{field_key}.bin",
+                        getattr(val, "content_type", None),
+                    )
+                    prop_name = "data" if "data" not in binaries else field_key
+                    binaries[prop_name] = bmeta
+                    if field_key != prop_name:
+                        binaries[field_key] = bmeta
+            else:
+                payload[field_key] = str(val)
+        if binaries:
+            payload["binary"] = binaries
+
+    rec = await run_workflow(
+        wf,
+        store.get_secrets_map(),
+        trigger_type="form",
+        trigger_payload=payload,
+        store=store,
+        execution_id=pre_ex_id,
+    )
+    saved = store.save_execution(rec)
+    final_output = _extract_final_node_output(wf, saved)
+    accept = (request.headers.get("accept") or "").lower()
+    if "application/json" in accept or "application/json" in ctype:
+        return {"execution_id": saved["id"], "status": saved["status"], "result": final_output}
+    pretty = html.escape(json.dumps(final_output, indent=2))
+    return HTMLResponse(
+        "<!doctype html><html><body style='background:#090d16;color:#f1f5f9;font-family:Inter,sans-serif;padding:36px;'>"
+        "<div style='max-width:640px;margin:0 auto;background:#111827;border:1px solid #1f2937;border-radius:12px;padding:24px;'>"
+        f"<h2 style='color:#4ade80;margin-top:0;'>✓ Submitted ({html.escape(saved['status'])})</h2>"
+        f"<p style='color:#94a3b8;font-size:13px;'>Execution ID: <code>{html.escape(saved['id'])}</code></p>"
+        f"<pre style='background:#0b1220;padding:14px;border-radius:8px;overflow:auto;font-size:12px;'>{pretty}</pre>"
+        f"<a href='/forms/{html.escape(wf_id)}' style='color:#fbbf24;font-size:13px;'>Submit another response</a> · "
+        "<a href='/' style='color:#94a3b8;font-size:13px;'>Back to Studio</a>"
+        "</div></body></html>"
+    )
+
+
+# --- Part 3 (T): Hosted Chat Trigger UI & API ---
+@app.get("/chat/{wf_id}", response_class=HTMLResponse)
+def hosted_chat_page(wf_id: str):
+    """Render a local dark-amber chat page connected to a chat_trigger workflow with session memory."""
+    wf = store.get_workflow(wf_id)
+    if not wf:
+        return HTMLResponse("<h2>Chat workflow not found</h2>", status_code=404)
+    trig = next((n for n in (wf.get("nodes") or []) if n.get("type") == "chat_trigger"), None)
+    if not trig:
+        return HTMLResponse("<h2>This workflow has no Chat Trigger node</h2>", status_code=400)
+    cfg = trig.get("config") or {}
+    title = html.escape(str(cfg.get("title") or wf.get("name") or "FlowForge Chat"))
+    welcome = html.escape(str(cfg.get("welcome_message") or "Send a message to start."))
+    safe_wf = html.escape(wf_id)
+    page = (
+        "<!doctype html><html><head><meta charset='utf-8'/>"
+        f"<title>{title} — FlowForge Chat</title></head>"
+        "<body style='margin:0;background:#090d16;color:#f1f5f9;font-family:Inter,system-ui,sans-serif;padding:28px 18px;'>"
+        "<div style='max-width:720px;margin:0 auto;background:#111827;border:1px solid #1f2937;border-radius:14px;padding:22px;'>"
+        "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;'>"
+        f"<h1 style='margin:0;font-size:19px;color:#fbbf24;'>💬 {title}</h1>"
+        "<a href='/' style='color:#94a3b8;font-size:12px;text-decoration:none;'>← Studio</a></div>"
+        f"<div id='log' style='min-height:280px;max-height:460px;overflow:auto;background:#0b1220;border:1px solid #1e293b;border-radius:10px;padding:14px;margin-bottom:14px;font-size:13px;'>"
+        f"<div style='color:#94a3b8;margin-bottom:10px;'>{welcome}</div></div>"
+        "<form id='f' style='display:flex;gap:8px;'>"
+        "<input id='msg' placeholder='Type a message…' required style='flex:1;padding:10px;border-radius:8px;background:#0b1220;color:#f1f5f9;border:1px solid #334155;'/>"
+        "<button type='submit' style='padding:10px 18px;border:none;border-radius:8px;background:#f59e0b;color:#090d16;font-weight:700;cursor:pointer;'>Send</button>"
+        "</form></div>"
+        "<script>"
+        "const sid='chat_'+Math.random().toString(36).slice(2,10);"
+        "document.getElementById('f').addEventListener('submit',async(e)=>{"
+        "e.preventDefault();const inp=document.getElementById('msg');const text=inp.value.trim();if(!text)return;inp.value='';"
+        "const log=document.getElementById('log');log.innerHTML+='<div style=\"margin:8px 0;color:#fbbf24;\"><b>You:</b> '+text.replace(/</g,'&lt;')+'</div>';"
+        f"const r=await fetch('/api/chat/{safe_wf}',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{message:text,session_id:sid}})}});"
+        "const d=await r.json();const rep=typeof d.reply==='string'?d.reply:JSON.stringify(d.reply);"
+        "log.innerHTML+='<div style=\"margin:8px 0;color:#e2e8f0;\"><b>Assistant:</b> '+rep.replace(/</g,'&lt;')+'</div>';log.scrollTop=log.scrollHeight;});"
+        "</script></body></html>"
+    )
+    return HTMLResponse(page)
+
+
+class ChatMessageIn(BaseModel):
+    message: str
+    session_id: str = "default_chat"
+
+
+@app.post("/api/chat/{wf_id}")
+async def chat_trigger_api(wf_id: str, body: ChatMessageIn):
+    """Run a chat_trigger workflow with {message, session_id} and return the terminal reply."""
+    wf = store.get_workflow(wf_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    trig = next((n for n in (wf.get("nodes") or []) if n.get("type") == "chat_trigger"), None)
+    if not trig:
+        raise HTTPException(status_code=400, detail="Workflow has no chat_trigger node")
+    val_errs = validate_workflow(wf, for_run=True)
+    if val_errs:
+        return JSONResponse({"detail": "Workflow validation failed", "errors": val_errs}, status_code=422)
+    rec = await run_workflow(
+        wf,
+        store.get_secrets_map(),
+        trigger_type="chat",
+        trigger_payload={"message": body.message, "session_id": body.session_id},
+        store=store,
+    )
+    saved = store.save_execution(rec)
+    final_out = _extract_final_node_output(wf, saved)
+    reply: Any = final_out
+    if isinstance(final_out, dict):
+        reply = final_out.get("answer") or final_out.get("response") or final_out.get("reply") or final_out.get("message") or final_out
+    return {"execution_id": saved["id"], "status": saved["status"], "session_id": body.session_id, "reply": reply}
+
+
+# --- Part 3 (O) & Part 4 (Value Meter / Control Mapping): Operations Metrics & Opportunity Tracker ---
+@app.get("/api/metrics")
+def get_operations_metrics():
+    return compute_operations_metrics(store)
+
+
+@app.get("/api/metrics/opportunity-tracker.csv")
+def download_opportunity_tracker_csv():
+    csv_text = export_opportunity_tracker_csv(store)
+    return PlainTextResponse(
+        csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="flowforge-opportunity-tracker.csv"'},
+    )
+
+
+@app.get("/metrics", response_class=HTMLResponse)
+def operations_metrics_page():
+    """Operations Metrics, Value Meter & Control Register dashboard."""
+    m = compute_operations_metrics(store)
+    t = m["totals"]
+    rows_html: list[str] = []
+    for row in m["by_workflow"]:
+        ctrls = ", ".join(html.escape(c) for c in (row.get("controls") or [])) or "—"
+        wf_name = html.escape(str(row.get("workflow_name") or row.get("workflow_id")))
+        rows_html.append(
+            "<tr style='border-top:1px solid #1e293b;'>"
+            f"<td style='padding:10px 12px;font-weight:600;'>{wf_name}</td>"
+            f"<td style='padding:10px 12px;'>{row['runs']}</td>"
+            f"<td style='padding:10px 12px;color:#f87171;'>{row['failures']}</td>"
+            f"<td style='padding:10px 12px;'>{row['p50_ms']} / {row['p95_ms']} ms</td>"
+            f"<td style='padding:10px 12px;color:#4ade80;'>{row['hours_saved']} h</td>"
+            f"<td style='padding:10px 12px;'>${row['ai_cost_usd']:.4f}</td>"
+            f"<td style='padding:10px 12px;font-size:11px;color:#fbbf24;'>{ctrls}</td>"
+            "</tr>"
+        )
+    table_body = "".join(rows_html)
+    page = (
+        "<!doctype html><html><head><meta charset='utf-8'/><title>Operations Metrics — FlowForge</title></head>"
+        "<body style='margin:0;background:#090d16;color:#f1f5f9;font-family:Inter,system-ui,sans-serif;padding:28px;'>"
+        "<div style='max-width:1100px;margin:0 auto;'>"
+        "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;'>"
+        "<div><h1 style='margin:0;font-size:22px;color:#fbbf24;'>📊 Operations Metrics & Control Mapping</h1>"
+        "<p style='margin:4px 0 0 0;color:#94a3b8;font-size:13px;'>p50/p95 latency, reliability, hours saved, AI cost, and governance control coverage.</p></div>"
+        "<div style='display:flex;gap:10px;'>"
+        "<a href='/api/metrics/opportunity-tracker.csv' style='padding:9px 14px;border-radius:8px;background:#f59e0b;color:#090d16;font-weight:700;text-decoration:none;font-size:13px;'>⬇ Export Opportunity Tracker CSV</a>"
+        "<a href='/' style='padding:9px 14px;border-radius:8px;background:#1e293b;color:#f1f5f9;text-decoration:none;font-size:13px;'>← Studio</a></div></div>"
+        "<div style='display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:20px;'>"
+        f"<div style='background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;'><div style='font-size:11px;color:#94a3b8;'>TOTAL RUNS</div><div style='font-size:24px;font-weight:700;'>{t['runs']}</div></div>"
+        f"<div style='background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;'><div style='font-size:11px;color:#94a3b8;'>FAILURES</div><div style='font-size:24px;font-weight:700;color:#f87171;'>{t['failures']}</div></div>"
+        f"<div style='background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;'><div style='font-size:11px;color:#94a3b8;'>P50 / P95</div><div style='font-size:20px;font-weight:700;'>{t['p50_ms']} / {t['p95_ms']} ms</div></div>"
+        f"<div style='background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;'><div style='font-size:11px;color:#94a3b8;'>HOURS SAVED</div><div style='font-size:24px;font-weight:700;color:#4ade80;'>{t['hours_saved']} h</div></div>"
+        f"<div style='background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;'><div style='font-size:11px;color:#94a3b8;'>AI COST</div><div style='font-size:24px;font-weight:700;'>${t['ai_cost_usd']:.4f}</div></div>"
+        "</div>"
+        "<table style='width:100%;border-collapse:collapse;background:#111827;border:1px solid #1f2937;border-radius:10px;overflow:hidden;font-size:13px;'>"
+        "<thead><tr style='background:#0f172a;text-align:left;color:#94a3b8;font-size:11px;text-transform:uppercase;'>"
+        "<th style='padding:10px 12px;'>Workflow</th><th style='padding:10px 12px;'>Runs</th><th style='padding:10px 12px;'>Fails</th>"
+        "<th style='padding:10px 12px;'>p50 / p95</th><th style='padding:10px 12px;'>Hours Saved</th><th style='padding:10px 12px;'>AI Cost</th><th style='padding:10px 12px;'>Controls</th></tr></thead>"
+        f"<tbody>{table_body}</tbody></table></div></body></html>"
+    )
+    return HTMLResponse(page)
 
 
 if __name__ == "__main__":

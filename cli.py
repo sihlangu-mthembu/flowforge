@@ -14,6 +14,7 @@ from flowforge.evals import run_workflow_evals
 from flowforge.exporter import export_workflow_to_python
 from flowforge.importer import import_n8n_workflow
 from flowforge.linter import lint_workflow
+from flowforge.ops import create_backup_archive, restore_backup_archive
 from flowforge.seed import seed_if_empty
 from flowforge.storage import DEFAULT_DB, Store, canonical_workflow_json
 from flowforge.tools import import_workbench_catalog
@@ -173,6 +174,22 @@ def cmd_tools_import_catalog(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backup(args: argparse.Namespace) -> int:
+    """O: Create a SHA-256 verified zip snapshot of SQLite DB, .vault.key, tools.toml & policies.toml."""
+    store = Store(Path(args.db) if args.db else DEFAULT_DB)
+    res = create_backup_archive(store, Path(args.output))
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    """O: Verify SHA-256 manifest and restore SQLite DB + .vault.key into target data directory."""
+    target_dir = Path(args.data_dir) if args.data_dir else DEFAULT_DB.parent
+    res = restore_backup_archive(Path(args.archive), target_dir)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="flowforge", description="FlowForge headless workflow CLI")
     parser.add_argument("--db", default=None, help="Path to FlowForge SQLite database")
@@ -227,6 +244,15 @@ def main(argv: list[str] | None = None) -> int:
     p_tcat.add_argument("catalog", help="Path to tools.yaml or tools.json")
     p_tcat.add_argument("--plugins-dir", default=None, help="Optional target plugins directory")
     p_tcat.set_defaults(func=cmd_tools_import_catalog)
+
+    p_bkp = sub.add_parser("backup", help="Create a verified backup zip of FlowForge DB, vault key & configs")
+    p_bkp.add_argument("output", help="Target backup .zip file path")
+    p_bkp.set_defaults(func=cmd_backup)
+
+    p_rst = sub.add_parser("restore", help="Verify and restore a FlowForge backup zip into a data directory")
+    p_rst.add_argument("archive", help="Source backup .zip file path")
+    p_rst.add_argument("--data-dir", default=None, help="Target data directory (defaults to ./data)")
+    p_rst.set_defaults(func=cmd_restore)
 
     args = parser.parse_args(argv)
     return args.func(args)

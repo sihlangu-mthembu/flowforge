@@ -38,6 +38,7 @@ from flowforge.rag import RAG_NODE_SPECS, RAG_TYPES, execute_rag_node
 from flowforge.rate_limit import acquire_credential_slot
 from flowforge.tools import execute_allowlisted_tool, load_tools_allowlist
 from flowforge.transforms import TRANSFORM_NODE_SPECS, TRANSFORM_TYPES, execute_transform_node
+from flowforge.v2_nodes import V2_NODE_SPECS, V2_NODE_TYPES, execute_v2_node
 
 LLM_PROVIDERS = ["ollama", "litellm", "bedrock", "gemini", "anthropic", "openai", "azure_openai", "groq", "openai_compatible"]
 
@@ -639,6 +640,7 @@ _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
 NODE_CATALOG: list[dict[str, Any]] = (
     BUILTIN_NODES
     + EMAIL_TRIGGER_SPECS
+    + V2_NODE_SPECS
     + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
     + FINANCE_NODE_SPECS
     + RAG_NODE_SPECS
@@ -655,6 +657,7 @@ def reload_plugins() -> list[dict[str, Any]]:
     NODE_CATALOG = (
         BUILTIN_NODES
         + EMAIL_TRIGGER_SPECS
+        + V2_NODE_SPECS
         + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
         + FINANCE_NODE_SPECS
         + RAG_NODE_SPECS
@@ -1025,6 +1028,18 @@ async def _execute_node_inner(
     if ntype in FINANCE_NODE_TYPES:
         return execute_finance_node(
             node, items, node_outputs, secrets, store=store, workflow=workflow, execution_id=execution_id
+        )
+
+    if ntype in V2_NODE_TYPES:
+        return await execute_v2_node(
+            node,
+            items,
+            node_outputs,
+            secrets,
+            trigger_payload=trigger_payload,
+            store=store,
+            workflow=workflow,
+            execution_id=execution_id,
         )
 
     if ntype in TRANSFORM_TYPES:

@@ -8,6 +8,7 @@ from typing import Any
 
 import flowforge.nodes as ff_nodes
 from flowforge.expressions import EXPR_RE, validate_expression_template
+from flowforge.policy import evaluate_policies
 
 
 def _is_expr(val: Any) -> bool:
@@ -358,5 +359,16 @@ def validate_workflow(wf: dict[str, Any], *, for_run: bool = False, store: Any =
                                     )
                         except ValueError:
                             pass
+
+    # Part 4: Policy-as-Code enforcement (policies.toml) on save & run
+    for pv in evaluate_policies(wf):
+        errors.append(
+            _err(
+                pv.get("node_id"),
+                pv.get("field"),
+                pv["problem"],
+                pv["fix"],
+            )
+        )
 
     return errors

@@ -29,6 +29,7 @@ from flowforge.email_triggers import EMAIL_TRIGGER_SPECS, EMAIL_TRIGGER_TYPES, e
 from flowforge.engine_v2 import PARALLEL_MAP_NODE_SPEC, execute_concurrent_batch_loop, execute_parallel_map_node
 from flowforge.expressions import resolve_value
 from flowforge.extract import verify_extraction
+from flowforge.finance import FINANCE_NODE_SPECS, FINANCE_NODE_TYPES, execute_finance_node
 from flowforge.guardrails import GUARDRAILS_NODE_SPEC, execute_guardrails_node
 from flowforge.integrations import INTEGRATION_NODE_SPECS, INTEGRATION_TYPES, execute_integration_node
 from flowforge.llm import call_llm_unified, call_llm_with_fallbacks
@@ -209,9 +210,11 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "icon": "⏱",
         "inputs": [],
         "outputs": ["main"],
-        "description": "Run automatically on a 5-field cron expression or fixed interval when active.",
+        "description": "Run automatically on a 5-field cron expression, business-calendar rule (SA holidays), or fixed interval when active.",
         "fields": [
             {"name": "cron", "label": "Cron expression (optional, e.g. */5 * * * *)", "kind": "text", "default": ""},
+            {"name": "business_calendar", "label": "Finance business-calendar rule (e.g. 'business day 3 of each month', 'last business day of the quarter', 'T+2')", "kind": "text", "default": ""},
+            {"name": "extra_closures", "label": "Firm extra closure dates (comma-separated YYYY-MM-DD)", "kind": "text", "default": ""},
             {"name": "interval_seconds", "label": "Fallback interval (seconds)", "kind": "number", "default": 60},
         ],
     },
@@ -637,6 +640,7 @@ NODE_CATALOG: list[dict[str, Any]] = (
     BUILTIN_NODES
     + EMAIL_TRIGGER_SPECS
     + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
+    + FINANCE_NODE_SPECS
     + RAG_NODE_SPECS
     + INTEGRATION_NODE_SPECS
     + TRANSFORM_NODE_SPECS
@@ -652,6 +656,7 @@ def reload_plugins() -> list[dict[str, Any]]:
         BUILTIN_NODES
         + EMAIL_TRIGGER_SPECS
         + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
+        + FINANCE_NODE_SPECS
         + RAG_NODE_SPECS
         + INTEGRATION_NODE_SPECS
         + TRANSFORM_NODE_SPECS
@@ -1016,6 +1021,11 @@ async def _execute_node_inner(
             "execution_id": execution_id,
         }
         return await _PLUGIN_HANDLERS[ntype](node, items, ctx)
+
+    if ntype in FINANCE_NODE_TYPES:
+        return execute_finance_node(
+            node, items, node_outputs, secrets, store=store, workflow=workflow, execution_id=execution_id
+        )
 
     if ntype in TRANSFORM_TYPES:
         return execute_transform_node(

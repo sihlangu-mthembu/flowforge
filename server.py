@@ -22,16 +22,18 @@ import httpx
 
 from croniter import croniter
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import flowforge.nodes as ff_nodes
 from flowforge.binary import resolve_binary_ref, save_binary
+from flowforge.calendar_sa import is_business_calendar_due, preview_next_run_dates
 from flowforge.diffing import diff_workflow_versions
 from flowforge.drafter import draft_workflow_from_prompt
 from flowforge.engine import TRIGGER_TYPES, maybe_trigger_error_workflow, run_single_node, run_workflow
 from flowforge.evals import run_workflow_evals
+from flowforge.evidence import build_evidence_pack_zip
 from flowforge.exporter import export_workflow_to_python
 from flowforge.expressions import ExpressionError, resolve_value
 from flowforge.importer import import_n8n_workflow
@@ -39,6 +41,7 @@ from flowforge.linter import lint_workflow
 from flowforge.mcp_authoring import MCP_AUTHORING_TOOL_NAMES, MCP_AUTHORING_TOOL_SPECS, handle_mcp_authoring_tool
 from flowforge.narrative import build_run_narrative
 from flowforge.openapi_gen import generate_openapi_nodes, load_openapi_spec
+from flowforge.policy import evaluate_policies, load_policies
 from flowforge.queue import JobQueue
 from flowforge.schemas import build_node_json_schema, render_nodes_docs_html
 from flowforge.seed import seed_if_empty
@@ -70,7 +73,18 @@ def _extract_hostname(host_header: str) -> str:
 
 
 def is_schedule_due(cfg: dict[str, Any], last_ts: float, now_ts: float) -> bool:
-    """Check whether a schedule_trigger (5-field cron or interval_seconds) is due."""
+    """Check whether a schedule_trigger (business_calendar, 5-field cron, or interval_seconds) is due."""
+    bcal = str(cfg.get("business_calendar") or "").strip()
+    if bcal:
+        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        last_dt = datetime.fromtimestamp(last_ts, tz=timezone.utc) if last_ts else None
+        if last_dt and last_dt.date() == now_dt.date():
+            return False
+        closures = [c.strip() for c in str(cfg.get("extra_closures") or "").split(",") if c.strip()]
+        try:
+            return is_business_calendar_due(bcal, now_dt.date(), extra_closures=closures)
+        except ValueError:
+            return False
     cron_expr = str(cfg.get("cron") or "").strip()
     if cron_expr:
         if not croniter.is_valid(cron_expr):
@@ -346,6 +360,35 @@ def nodes_docs_page():
 @app.get("/api/authoring-audit")
 def list_authoring_audit_endpoint(workflow_id: str | None = None, limit: int = 50):
     return {"entries": store.list_authoring_audit(workflow_id=workflow_id or None, limit=limit)}
+
+
+@app.get("/api/schedule/preview")
+def preview_business_calendar_endpoint(expr: str, count: int = 12, start_date: str | None = None, extra_closures: str = ""):
+    """Part 4: Preview the next N run dates for a South African business-calendar schedule expression."""
+    import datetime as _dt
+
+    try:
+        ref = _dt.date.fromisoformat(start_date[:10]) if start_date else None
+        closures = [c.strip() for c in extra_closures.split(",") if c.strip()]
+        dates = preview_next_run_dates(expr, start_date=ref, count=count, extra_closures=closures)
+        return {"expr": expr, "count": len(dates), "dates": dates}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/policies")
+def get_policies_endpoint():
+    """Part 4: Return active policies.toml rules and recorded time-bound exceptions."""
+    return load_policies()
+
+
+@app.get("/api/workflows/{wf_id}/policy-check")
+def check_workflow_policy_endpoint(wf_id: str):
+    wf = store.get_workflow(wf_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    viols = evaluate_policies(wf)
+    return {"workflow_id": wf_id, "compliant": len(viols) == 0, "violations": viols}
 
 
 @app.get("/api/tools")
@@ -861,6 +904,20 @@ def get_execution_narrative(ex_id: str):
     if not ex:
         raise HTTPException(status_code=404, detail="Execution not found")
     return {"execution_id": ex_id, "narrative": build_run_narrative(ex)}
+
+
+@app.get("/api/executions/{ex_id}/evidence-pack")
+def download_evidence_pack_endpoint(ex_id: str):
+    """Part 4: Download a self-contained auditor Evidence Pack zip with SHA-256 manifest."""
+    try:
+        zip_bytes, _manifest = build_evidence_pack_zip(store, ex_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Execution not found")
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="evidence_{ex_id}.zip"'},
+    )
 
 
 @app.post("/api/executions/{ex_id}/retry-from/{node_id}")

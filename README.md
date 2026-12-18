@@ -78,11 +78,17 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   - `POST /api/workflows/import-n8n`: maps **65+ common n8n node types**, converts common `$('Node').item.json` / `$json['k']` expressions, and returns a structured `import_report`.
   - **Workflow Evals (`cli.py eval <id> --min-score 1.0` / `POST /api/workflows/{id}/eval`):** save trigger payloads + field assertions (`equals`, `approx`, `contains`, `exists`) per workflow and gate changes in CI with versioned score history.
   - **✨ Describe-It Draft Generator (`POST /api/workflows/draft` + `✨ Draft` button):** generates an auto-laid-out, schema-validated unsaved draft graph from plain English.
-- **59 Nodes (57 Built-ins + 2 Drop-in Plugins):**
-  - *Triggers (6):* Manual Trigger, Live HTTP Webhook, Schedule Trigger, Folder Watcher, IMAP Email Trigger, Microsoft Graph Mail Trigger (Delta)
+- **Regulated Finance Core (Beyond n8n — Part 4):**
+  - **Business-Calendar Scheduling (`calendar_sa.py`):** South African public holidays (incl. Sunday→Monday observance) + firm closures supporting `"business day 3 of each month"`, `"last business day of the quarter"`, and `"T+2"` with next-12-dates preview (`GET /api/schedule/preview`).
+  - **Reconciliation Node (`reconcile_datasets`):** Key matching with per-column abs/rel tolerances (`matched` / `breaks` / `unmatched_a` / `unmatched_b` / `escalated`), persisting break ageing in SQLite across runs and escalating breaks older than N days.
+  - **Number-Check Node (`number_check`):** Traces every quantitative figure in text (e.g., AI commentary) against a source table within tolerance, routing clean commentary to `auto` and unmatched figures to `review`.
+  - **Auditor Evidence Pack Zip (`GET /api/executions/{id}/evidence-pack`):** One self-contained `.zip` containing `manifest.json` (SHA-256 checksums), `inputs_outputs.json`, `node_results.json`, `approvals.json`, `audit_chain_verification.json`, `workflow_version.json`, and `run_narrative.txt`.
+  - **Policy-as-Code (`policies.toml`):** Enforced on save & run (`422` on violation) for plaintext secrets, unapproved AI outbound sends, guardrails-before-LLM, host allowlists, and public webhook justification — unless an active time-bound exception (`expires_at`) is recorded.
+- **61 Nodes (59 Built-ins + 2 Drop-in Plugins):**
+  - *Triggers (6):* Manual Trigger, Live HTTP Webhook, Schedule Trigger (Cron + SA Business Calendar), Folder Watcher, IMAP Email Trigger, Microsoft Graph Mail Trigger (Delta)
   - *Actions (20):* HTTP Request, AI / LLM, AI Agent (Tools + Memory), Structured Extract (Checked), RAG Document Chunker, RAG Vector Store Index, RAG Hybrid Retriever, RAG Answer (Cited + Checked), Respond to Webhook, Notify, Send Email (SMTP), Microsoft Graph (M365), Google Workspace (Gmail/Drive/Sheets), SFTP / FTP File Transfer, Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), MCP Client
-  - *Logic (11):* If Branch, Switch, Execute Sub-Workflow, **Parallel Map (Sub-Workflow)**, Loop / Paginate (Concurrent Batches), Delay, Wait / Resume, Human Approval (Four-Eyes), Guardrails (PII / Policy), No Operation, Stop and Error
-  - *Data (20):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, Aggregate, Summarize, Sort, Limit, Remove Duplicates, Rename Keys, Compare Datasets, Date & Time, Crypto / Hash, HTML Extract, XML ↔ JSON, Markdown ↔ HTML, Edit Image (Pillow)
+  - *Logic (12):* If Branch, Switch, Execute Sub-Workflow, Parallel Map (Sub-Workflow), Loop / Paginate (Concurrent Batches), Delay, Wait / Resume, Human Approval (Four-Eyes), Guardrails (PII / Policy), **Number-Check (Commentary vs Table)**, No Operation, Stop and Error
+  - *Data (21):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, Aggregate, Summarize, Sort, Limit, Remove Duplicates, Rename Keys, Compare Datasets, **Reconcile Datasets (Tolerances + Ageing)**, Date & Time, Crypto / Hash, HTML Extract, XML ↔ JSON, Markdown ↔ HTML, Edit Image (Pillow)
   - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build
 - **13 Seeded Starter Workflows** (including *POPIA Guardrails (A6)* and *Local Hybrid RAG: Policy Q&A + Citation Gate (A5)*).
 

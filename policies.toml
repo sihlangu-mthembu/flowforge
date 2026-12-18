@@ -1,0 +1,18 @@
+# FlowForge Policy-as-Code (Part 4)
+# Enforced on workflow save and run. Violations block with HTTP 422 unless an active,
+# time-bound exception (`expires_at` in ISO-8601 UTC) is recorded below or in workflow settings.
+
+[rules]
+no_plaintext_secrets = true
+require_approval_or_check_for_ai_outbound = true
+require_guardrails_before_llm = false
+public_webhook_requires_justification = false
+allowed_external_hosts = []
+
+# Example time-bound exception:
+# [[exceptions]]
+# rule = "require_approval_or_check_for_ai_outbound"
+# workflow_id = "wf_internal_digest"
+# reason = "Internal-only summary to private team channel"
+# approved_by = "Head of Operations"
+# expires_at = "2027-01-01T00:00:00Z"

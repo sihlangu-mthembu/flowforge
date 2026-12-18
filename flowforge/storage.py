@@ -232,6 +232,17 @@ CREATE TABLE IF NOT EXISTS extraction_corrections (
     created_at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_corr_wf ON extraction_corrections (workflow_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS recon_breaks (
+    scope         TEXT NOT NULL,
+    break_key     TEXT NOT NULL,
+    break_type    TEXT NOT NULL,
+    details_json  TEXT NOT NULL DEFAULT '{}',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'open',
+    PRIMARY KEY (scope, break_key)
+);
 """
 
 
@@ -1435,3 +1446,57 @@ class Store:
                 (credential_id, float(since_ts)),
             ).fetchone()
         return int(row["cnt"]), (float(row["oldest"]) if row["oldest"] is not None else None)
+
+    # --- Part 4: Reconciliation Break Ageing Across Runs ---
+    def touch_recon_break(
+        self,
+        scope: str,
+        break_key: str,
+        break_type: str,
+        details: dict[str, Any],
+        *,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_iso = (now_dt or datetime.now(timezone.utc)).isoformat(timespec="seconds")
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM recon_breaks WHERE scope = ? AND break_key = ?",
+                (scope, break_key),
+            ).fetchone()
+            if row and row["status"] == "open":
+                first_seen = row["first_seen_at"]
+                conn.execute(
+                    "UPDATE recon_breaks SET break_type = ?, details_json = ?, last_seen_at = ? WHERE scope = ? AND break_key = ?",
+                    (break_type, json.dumps(details, default=str), now_iso, scope, break_key),
+                )
+            else:
+                first_seen = now_iso
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO recon_breaks (scope, break_key, break_type, details_json, first_seen_at, last_seen_at, status)
+                    VALUES (?, ?, ?, ?, ?, ?, 'open')
+                    """,
+                    (scope, break_key, break_type, json.dumps(details, default=str), first_seen, now_iso),
+                )
+        return {"scope": scope, "break_key": break_key, "break_type": break_type, "first_seen_at": first_seen, "last_seen_at": now_iso, "status": "open"}
+
+    def resolve_recon_break(self, scope: str, break_key: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE recon_breaks SET status = 'resolved', last_seen_at = ? WHERE scope = ? AND break_key = ? AND status = 'open'",
+                (_now(), scope, break_key),
+            )
+
+    def list_recon_breaks(self, scope: str | None = None, status: str = "open") -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if scope:
+                rows = conn.execute(
+                    "SELECT * FROM recon_breaks WHERE scope = ? AND status = ? ORDER BY first_seen_at ASC",
+                    (scope, status),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM recon_breaks WHERE status = ? ORDER BY first_seen_at ASC",
+                    (status,),
+                ).fetchall()
+        return [{**dict(r), "details": json.loads(r["details_json"] or "{}")} for r in rows]

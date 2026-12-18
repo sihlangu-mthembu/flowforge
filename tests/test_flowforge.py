@@ -248,12 +248,14 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
             seed_if_empty(server.store)
             try:
                 with local_test_client() as client:
-                    # 67 built-ins + 2 drop-in plugins = 69 nodes
+                    # 69 built-ins + 2 drop-in plugins = 71 nodes
                     r = client.get("/api/nodes")
                     self.assertEqual(r.status_code, 200)
                     nodes = r.json()["nodes"]
-                    self.assertEqual(len(nodes), 69)
+                    self.assertEqual(len(nodes), 71)
                     node_types = {n["type"] for n in nodes}
+                    self.assertIn("pipeline_run", node_types)
+                    self.assertIn("databricks_sql", node_types)
                     self.assertIn("sql_analytics", node_types)
                     self.assertIn("excel_template", node_types)
                     self.assertIn("doc_template", node_types)
@@ -283,8 +285,8 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
                     self.assertIn("plugin_rss_feed", node_types)
 
                     # Health + Plugin hot-reload
-                    self.assertEqual(client.get("/api/health").json()["nodes"], 69)
-                    self.assertEqual(client.post("/api/plugins/reload", json={}).json()["count"], 69)
+                    self.assertEqual(client.get("/api/health").json()["nodes"], 71)
+                    self.assertEqual(client.post("/api/plugins/reload", json={}).json()["count"], 71)
 
                     # Typed Credentials CRUD + Header Injection (Bearer, Basic, API Key)
                     c1 = client.post("/api/credentials", json={"name": "Stripe", "kind": "bearer", "data": {"token": "tok_live_999"}})

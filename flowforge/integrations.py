@@ -85,14 +85,20 @@ INTEGRATION_NODE_SPECS: list[dict[str, Any]] = [
                 "kind": "select",
                 "options": [
                     "outlook_list_mail",
+                    "outlook_shared_mailbox_list",
                     "outlook_send_mail",
                     "teams_post_message",
                     "onedrive_list_files",
                     "onedrive_upload_file",
+                    "sharepoint_watch_folder",
+                    "sharepoint_download_file",
+                    "sharepoint_upload_file",
                     "excel_append_row",
                 ],
                 "default": "outlook_list_mail",
             },
+            {"name": "shared_mailbox", "label": "Shared Mailbox email (outlook_shared_mailbox_list)", "kind": "text", "default": ""},
+            {"name": "site_id", "label": "SharePoint Site ID (optional — defaults to root /me/drive if blank)", "kind": "text", "default": ""},
             {"name": "to_addr", "label": "Outlook To email (outlook_send_mail)", "kind": "text", "default": ""},
             {"name": "subject", "label": "Email subject", "kind": "text", "default": ""},
             {"name": "body", "label": "Message / email body", "kind": "textarea", "default": "{{ $json.message }}"},
@@ -184,7 +190,13 @@ INTEGRATION_NODE_SPECS: list[dict[str, Any]] = [
 INTEGRATION_TYPES = {s["type"] for s in INTEGRATION_NODE_SPECS}
 _WRITE_SQL_RE = re.compile(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|ATTACH|DETACH|VACUUM|PRAGMA\s+\w+\s*=)\b", re.I)
 
-_MS_GRAPH_WRITE_OPS = {"outlook_send_mail", "teams_post_message", "onedrive_upload_file", "excel_append_row"}
+_MS_GRAPH_WRITE_OPS = {
+    "outlook_send_mail",
+    "teams_post_message",
+    "onedrive_upload_file",
+    "sharepoint_upload_file",
+    "excel_append_row",
+}
 _GOOGLE_WRITE_OPS = {"gmail_send_message", "sheets_append_row"}
 
 
@@ -421,6 +433,16 @@ async def execute_integration_node(
                     r = await client.get(f"{base_url}/me/messages?$top=10", headers=headers)
                     r.raise_for_status()
                     out.append({**it, "ms_graph_op": op, "messages": r.json().get("value", [])})
+                elif op == "outlook_shared_mailbox_list":
+                    mbox = str(_res(cfg.get("shared_mailbox", ""), it, idx, "shared_mailbox")).strip()
+                    if not mbox:
+                        raise ValueError("outlook_shared_mailbox_list requires shared_mailbox")
+                    r = await client.get(
+                        f"{base_url}/users/{quote(mbox)}/mailFolders/Inbox/messages?$top=20",
+                        headers=headers,
+                    )
+                    r.raise_for_status()
+                    out.append({**it, "ms_graph_op": op, "shared_mailbox": mbox, "messages": r.json().get("value", [])})
                 elif op == "outlook_send_mail":
                     to_addr = str(_res(cfg.get("to_addr", ""), it, idx, "to_addr")).strip()
                     subj = str(_res(cfg.get("subject", "FlowForge Notice"), it, idx, "subject"))
@@ -465,6 +487,55 @@ async def execute_integration_node(
                     )
                     r.raise_for_status()
                     out.append({**it, "ms_graph_op": op, "uploaded": dpath, "drive_item": r.json() if r.content else {"ok": True}})
+                elif op == "sharepoint_watch_folder":
+                    site_id = str(_res(cfg.get("site_id", ""), it, idx, "site_id")).strip()
+                    dpath = str(_res(cfg.get("drive_path", ""), it, idx, "drive_path")).strip().strip("/")
+                    drive_root = f"{base_url}/sites/{quote(site_id)}/drive" if site_id else f"{base_url}/me/drive"
+                    url = f"{drive_root}/root:/{quote(dpath)}:/children" if dpath else f"{drive_root}/root/children"
+                    r = await client.get(url, headers=headers)
+                    r.raise_for_status()
+                    entries = r.json().get("value", [])
+                    skey = f"sp_watch:{node.get('id', 'sp')}:{site_id}:{dpath}"
+                    seen = (store.get_poll_state(skey) or {}).get("seen", {}) if store is not None else {}
+                    new_files = []
+                    updated_seen = dict(seen)
+                    for entry in entries:
+                        fid = str(entry.get("id") or entry.get("name") or "")
+                        sig = str(entry.get("eTag") or entry.get("lastModifiedDateTime") or entry.get("size") or "")
+                        if fid and seen.get(fid) != sig:
+                            new_files.append(entry)
+                            updated_seen[fid] = sig
+                    if store is not None:
+                        store.set_poll_state(skey, {"seen": updated_seen})
+                    out.append({**it, "ms_graph_op": op, "drive_path": dpath, "new_files": new_files, "count": len(new_files)})
+                elif op == "sharepoint_download_file":
+                    site_id = str(_res(cfg.get("site_id", ""), it, idx, "site_id")).strip()
+                    dpath = str(_res(cfg.get("drive_path", ""), it, idx, "drive_path")).strip().strip("/")
+                    if not dpath:
+                        raise ValueError("sharepoint_download_file requires drive_path")
+                    drive_root = f"{base_url}/sites/{quote(site_id)}/drive" if site_id else f"{base_url}/me/drive"
+                    r = await client.get(f"{drive_root}/root:/{quote(dpath)}:/content", headers={"Authorization": f"Bearer {token}"})
+                    r.raise_for_status()
+                    fname = Path(dpath).name or "download.bin"
+                    bmeta = save_binary(execution_id or "adhoc", r.content, fname, r.headers.get("content-type"))
+                    bins = dict(it.get("binary") or {})
+                    bins[bprop] = bmeta
+                    out.append({**it, "ms_graph_op": op, "downloaded": dpath, "file_name": fname, "size": bmeta["size"], "binary": bins})
+                elif op == "sharepoint_upload_file":
+                    site_id = str(_res(cfg.get("site_id", ""), it, idx, "site_id")).strip()
+                    dpath = str(_res(cfg.get("drive_path", "upload.bin"), it, idx, "drive_path")).strip().strip("/")
+                    bmeta = (it.get("binary") or {}).get(bprop)
+                    if not bmeta or not bmeta.get("ref"):
+                        raise ValueError(f"SharePoint upload requires binary.{bprop}")
+                    raw_bytes = resolve_binary_ref(bmeta["ref"]).read_bytes()
+                    drive_root = f"{base_url}/sites/{quote(site_id)}/drive" if site_id else f"{base_url}/me/drive"
+                    r = await client.put(
+                        f"{drive_root}/root:/{quote(dpath)}:/content",
+                        headers={"Authorization": f"Bearer {token}", "Content-Type": bmeta.get("mime_type", "application/octet-stream")},
+                        content=raw_bytes,
+                    )
+                    r.raise_for_status()
+                    out.append({**it, "ms_graph_op": op, "uploaded": dpath, "site_id": site_id, "drive_item": r.json() if r.content else {"ok": True}})
                 elif op == "excel_append_row":
                     wb_id = str(_res(cfg.get("workbook_id", ""), it, idx, "workbook_id")).strip()
                     tname = str(_res(cfg.get("table_name", "Table1"), it, idx, "table_name")).strip()

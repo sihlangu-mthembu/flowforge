@@ -153,3 +153,65 @@ async def main(trigger_payload: dict[str, Any] | None = None) -> dict[str, Any]:
 if __name__ == "__main__":
     print(json.dumps(asyncio.run(main()), indent=2))
 '''
+
+
+def export_workflow_to_databricks(workflow: dict[str, Any], *, secret_scope: str = "flowforge") -> str:
+    """Step 4: Export an approved workflow as a Databricks Python notebook / job task."""
+    nodes = _topo_order(workflow.get("nodes") or [], workflow.get("edges") or [])
+    wf_name = workflow.get("name") or "FlowForge Workflow"
+    wf_id = workflow.get("id") or "workflow"
+
+    cells: list[str] = [
+        "# Databricks notebook source",
+        f"# MAGIC %md\n# MAGIC # {wf_name} (`{wf_id}`)\n# MAGIC Exported from FlowForge for execution as a Databricks Workflow Job.",
+        "# COMMAND ----------",
+        "import json\nimport subprocess\nfrom datetime import datetime, timezone\n\n"
+        f"SECRET_SCOPE = {secret_scope!r}\n"
+        "def get_secret(key: str) -> str:\n"
+        "    try:\n"
+        "        return dbutils.secrets.get(scope=SECRET_SCOPE, key=key)  # noqa: F821\n"
+        "    except Exception:\n"
+        "        import os\n"
+        "        return os.getenv(key, '')\n\n"
+        "step_outputs = {}",
+    ]
+
+    for idx, node in enumerate(nodes, start=1):
+        nid = node["id"]
+        ntype = node["type"]
+        nname = node.get("name") or nid
+        cfg = node.get("config") or {}
+        cells.append("# COMMAND ----------")
+        cells.append(f"# Step {idx}: {nname} ({ntype}, id={nid})")
+        if ntype == "databricks_sql":
+            q = str(cfg.get("query") or "SELECT 1 AS ok")
+            cells.append(
+                f"df_{nid} = spark.sql({q!r})  # noqa: F821\n"
+                f"step_outputs[{nid!r}] = [row.asDict() for row in df_{nid}.collect()]\n"
+                f"display(df_{nid})  # noqa: F821"
+            )
+        elif ntype == "run_tool":
+            tname = str(cfg.get("tool_name") or "")
+            cells.append(
+                f"# Allowlisted workbench CLI tool: {tname}\n"
+                f"print('Running allowlisted tool:', {tname!r})\n"
+                f"step_outputs[{nid!r}] = {{'tool': {tname!r}, 'status': 'configured'}}"
+            )
+        else:
+            cells.append(
+                f"node_cfg_{nid} = json.loads({json.dumps(json.dumps(cfg, sort_keys=True))})\n"
+                f"print('Executing step {idx}:', {nname!r}, {ntype!r})\n"
+                f"step_outputs[{nid!r}] = {{'node_id': {nid!r}, 'type': {ntype!r}, 'config': node_cfg_{nid}}}"
+            )
+
+    cells.append("# COMMAND ----------")
+    cells.append(
+        "print('Completed Databricks job export for:', "
+        f"{wf_id!r}, 'steps:', len(step_outputs))\n"
+        "try:\n"
+        "    dbutils.notebook.exit(json.dumps({'workflow_id': "
+        f"{wf_id!r}, 'steps': list(step_outputs.keys())}}))  # noqa: F821\n"
+        "except NameError:\n"
+        "    pass\n"
+    )
+    return "\n\n".join(cells)

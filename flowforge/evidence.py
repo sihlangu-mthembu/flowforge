@@ -22,11 +22,33 @@ def build_evidence_pack_zip(store: Any, execution_id: str) -> tuple[bytes, dict[
     vers = store.list_workflow_versions(ex["workflow_id"], limit=1)
     wf_version = store.get_workflow_version(ex["workflow_id"], vers[0]["version_num"]) if vers else None
 
-    # Approvals, votes, and extraction corrections linked to this execution
+    # Approvals, votes, distinct approver chain, and extraction corrections linked to this execution
     all_waits = [w for w in store.list_waits(status=None) if w["execution_id"] == execution_id]
     approvals_data = []
+    approver_chain = []
+    distinct_identities: list[str] = []
     for w in all_waits:
-        approvals_data.append({**w, "votes": store.list_approval_votes(w["token"])})
+        votes = store.list_approval_votes(w["token"])
+        approvals_data.append({**w, "votes": votes})
+        for v in votes:
+            ident_key = str(v.get("approver_id") or v.get("approver") or "")
+            if ident_key and ident_key not in distinct_identities:
+                distinct_identities.append(ident_key)
+            approver_chain.append(
+                {
+                    "wait_token": w["token"],
+                    "node_id": w["node_id"],
+                    "approver": v.get("approver"),
+                    "approver_id": v.get("approver_id") or v.get("approver"),
+                    "identity_source": v.get("identity_source") or "local_os",
+                    "identity_label": v.get("identity_label") or "local, not four-eyes",
+                    "decision": v.get("decision"),
+                    "comment": v.get("comment") or "",
+                    "item_version": v.get("item_version") or "",
+                    "channel": v.get("channel") or "web",
+                    "approved_at": v.get("created_at"),
+                }
+            )
     corrections = [
         c for c in store.list_extraction_corrections(workflow_id=ex["workflow_id"], limit=500)
         if c["execution_id"] == execution_id
@@ -62,7 +84,16 @@ def build_evidence_pack_zip(store: Any, execution_id: str) -> tuple[bytes, dict[
     files: dict[str, bytes] = {
         "inputs_outputs.json": json.dumps(inputs_outputs, indent=2, default=str).encode("utf-8"),
         "node_results.json": json.dumps(node_results, indent=2, default=str).encode("utf-8"),
-        "approvals.json": json.dumps({"approvals": approvals_data, "extraction_corrections": corrections}, indent=2, default=str).encode("utf-8"),
+        "approvals.json": json.dumps(
+            {
+                "approvals": approvals_data,
+                "approver_chain": approver_chain,
+                "distinct_identities": distinct_identities,
+                "extraction_corrections": corrections,
+            },
+            indent=2,
+            default=str,
+        ).encode("utf-8"),
         "audit_chain_verification.json": json.dumps(
             {"verification": chain_verification, "execution_chain_entry": chain_entry},
             indent=2,

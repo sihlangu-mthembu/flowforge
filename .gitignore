@@ -2,7 +2,9 @@
 __pycache__/
 *.pyc
 data/*.db
+data/*.db-*
 data/.vault.key
 data/workspace/
 data/binary/
+data/tools_state/
 .env

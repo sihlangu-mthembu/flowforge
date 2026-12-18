@@ -34,6 +34,7 @@ from flowforge.finance import FINANCE_NODE_SPECS, FINANCE_NODE_TYPES, execute_fi
 from flowforge.guardrails import GUARDRAILS_NODE_SPEC, execute_guardrails_node
 from flowforge.integrations import INTEGRATION_NODE_SPECS, INTEGRATION_TYPES, execute_integration_node
 from flowforge.llm import call_llm_unified, call_llm_with_fallbacks
+from flowforge.platform_nodes import PLATFORM_NODE_SPECS, PLATFORM_NODE_TYPES, execute_platform_node
 from flowforge.plugins import load_plugins
 from flowforge.rag import RAG_NODE_SPECS, RAG_TYPES, execute_rag_node
 from flowforge.rate_limit import acquire_credential_slot
@@ -643,6 +644,7 @@ NODE_CATALOG: list[dict[str, Any]] = (
     + EMAIL_TRIGGER_SPECS
     + V2_NODE_SPECS
     + DOC_SQL_NODE_SPECS
+    + PLATFORM_NODE_SPECS
     + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
     + FINANCE_NODE_SPECS
     + RAG_NODE_SPECS
@@ -661,6 +663,7 @@ def reload_plugins() -> list[dict[str, Any]]:
         + EMAIL_TRIGGER_SPECS
         + V2_NODE_SPECS
         + DOC_SQL_NODE_SPECS
+        + PLATFORM_NODE_SPECS
         + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
         + FINANCE_NODE_SPECS
         + RAG_NODE_SPECS
@@ -789,7 +792,13 @@ def _is_side_effect_node(ntype: str, cfg: dict[str, Any]) -> bool:
     if ntype in ("sql_query", "db_query"):
         q = str(cfg.get("query") or "").strip().upper()
         return bool(q and not q.startswith(("SELECT", "PRAGMA", "WITH")))
-    if ntype == "ms_graph" and str(cfg.get("operation") or "") in ("outlook_send_mail", "teams_post_message", "onedrive_upload_file", "excel_append_row"):
+    if ntype == "ms_graph" and str(cfg.get("operation") or "") in (
+        "outlook_send_mail",
+        "teams_post_message",
+        "onedrive_upload_file",
+        "sharepoint_upload_file",
+        "excel_append_row",
+    ):
         return True
     if ntype == "google_workspace" and str(cfg.get("operation") or "") in ("gmail_send_message", "sheets_append_row"):
         return True
@@ -1053,6 +1062,18 @@ async def _execute_node_inner(
             secrets,
             workflow=workflow,
             execution_id=execution_id,
+        )
+
+    if ntype in PLATFORM_NODE_TYPES:
+        return await execute_platform_node(
+            node,
+            items,
+            node_outputs,
+            secrets,
+            store=store,
+            workflow=workflow,
+            execution_id=execution_id,
+            simulate=simulate,
         )
 
     if ntype in TRANSFORM_TYPES:

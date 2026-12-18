@@ -6,6 +6,11 @@ from flowforge.storage import Store
 
 
 def seed_if_empty(store: Store) -> None:
+    # Always ensure the 6 ready-made RisCura workflow templates exist in the gallery (idempotent)
+    from flowforge.riscura_templates import seed_riscura_templates
+
+    seed_riscura_templates(store)
+
     if store.list_workflows():
         return
 

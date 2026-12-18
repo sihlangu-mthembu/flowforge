@@ -12,7 +12,7 @@ from typing import Any
 
 from flowforge.engine import run_workflow
 from flowforge.evals import run_workflow_evals
-from flowforge.exporter import export_workflow_to_python
+from flowforge.exporter import export_workflow_to_databricks, export_workflow_to_python
 from flowforge.importer import import_n8n_workflow
 from flowforge.linter import lint_workflow
 from flowforge.ops import create_backup_archive, is_encrypted_backup, restore_backup_archive
@@ -166,6 +166,22 @@ def cmd_export_python(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export_databricks(args: argparse.Namespace) -> int:
+    """Step 4: Export workflow as a Databricks Python notebook / job task."""
+    store = _load_store(args.db)
+    wf = store.get_workflow(args.workflow_id)
+    if not wf:
+        print(f"Error: workflow '{args.workflow_id}' not found.", file=sys.stderr)
+        return 2
+    code = export_workflow_to_databricks(wf, secret_scope=args.secret_scope)
+    if args.output:
+        Path(args.output).write_text(code, encoding="utf-8", newline="\n")
+        print(f"Exported Databricks notebook job -> {args.output}")
+    else:
+        print(code)
+    return 0
+
+
 def cmd_tools_import_catalog(args: argparse.Namespace) -> int:
     res = import_workbench_catalog(
         Path(args.catalog),
@@ -237,6 +253,12 @@ def main(argv: list[str] | None = None) -> int:
     p_exppy.add_argument("workflow_id", help="Workflow ID to export")
     p_exppy.add_argument("-o", "--output", default=None, help="Output .py file path")
     p_exppy.set_defaults(func=cmd_export_python)
+
+    p_expdb = sub.add_parser("export-databricks", help="Export a workflow as a Databricks Python notebook job")
+    p_expdb.add_argument("workflow_id", help="Workflow ID to export")
+    p_expdb.add_argument("-o", "--output", default=None, help="Output .py notebook file path")
+    p_expdb.add_argument("--secret-scope", default="flowforge", help="Databricks secret scope name")
+    p_expdb.set_defaults(func=cmd_export_databricks)
 
     p_exp = sub.add_parser("export", help="Export a workflow as canonical JSON")
     p_exp.add_argument("workflow_id", help="Workflow ID to export")

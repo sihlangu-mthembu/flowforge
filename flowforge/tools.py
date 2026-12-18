@@ -19,9 +19,22 @@ from flowforge.binary import resolve_binary_ref, save_binary
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_TOOLS_TOML = ROOT_DIR / "tools.toml"
 PLUGINS_DIR = ROOT_DIR / "plugins"
+WORKSPACE_DIR = ROOT_DIR / "data" / "workspace"
+TOOLS_DATA_DIR = ROOT_DIR / "data" / "tools_state"
 
 # Minimal safe OS variables required for Python/subprocess launch (never leaks app secrets!)
 _BASE_ENV_KEYS = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT", "HOME", "USERPROFILE", "LANG", "LC_ALL"}
+
+
+def _resolve_cli_binary(bin_name: str) -> str:
+    """Resolve a CLI executable installed alongside sys.executable (venv Scripts/bin) or on PATH."""
+    py_dir = Path(sys.executable).resolve().parent
+    candidates = [py_dir / bin_name, py_dir / f"{bin_name}.exe", py_dir / f"{bin_name}.cmd"]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    found = shutil.which(bin_name)
+    return found or bin_name
 
 
 def load_tools_allowlist(toml_path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -38,24 +51,33 @@ def load_tools_allowlist(toml_path: Path | None = None) -> dict[str, dict[str, A
         cmd = spec.get("command") or spec.get("args")
         if not isinstance(cmd, list) or not cmd:
             continue
+        ok_codes = [int(c) for c in (spec.get("ok") if spec.get("ok") is not None else [0])]
+        warn_codes = [int(c) for c in (spec.get("warn") if spec.get("warn") is not None else [1])]
+        block_codes = [int(c) for c in (spec.get("block") if spec.get("block") is not None else [2])]
         out[str(name)] = {
             "name": str(name),
             "description": str(spec.get("description") or ""),
             "command": [str(arg) for arg in cmd],
             "cwd": str(spec.get("cwd") or "."),
-            "timeout_s": float(spec.get("timeout_s") or 30.0),
+            "timeout_s": float(spec.get("timeout_s") or 60.0),
             "output_format": str(spec.get("output_format") or "json"),
             "side_effects": bool(spec.get("side_effects", False)),
             "inputs": list(spec.get("inputs") or []),
             "outputs": list(spec.get("outputs") or []),
             "env_allow": [str(k) for k in (spec.get("env_allow") or [])],
             "checks": [str(c) for c in (spec.get("checks") or [])],
+            "ok": ok_codes,
+            "warn": warn_codes,
+            "block": block_codes,
+            "demo_fixture": bool(spec.get("demo_fixture", False)),
         }
     return out
 
 
 def _render_arg(template: str, subs: dict[str, str], item: dict[str, Any]) -> str:
     out = template
+    if out.startswith("{cli:") and out.endswith("}"):
+        return _resolve_cli_binary(out[5:-1].strip())
     for k, v in subs.items():
         out = out.replace(k, v)
     if "{item." in out:
@@ -92,10 +114,13 @@ def _write_csv(path: Path, items: list[dict[str, Any]]) -> None:
 
 
 def _parse_output_file(path: Path, fmt: str) -> Any:
-    """Parse a declared output file; raises ValueError on corrupt/unparseable content."""
+    """Parse a declared output file; raises ValueError on corrupt/unparseable content.
+
+    Supported parsers: json, csv, md, text, file, xlsx, none.
+    """
     f = (fmt or "none").strip().lower()
-    if f == "none":
-        return {"file_name": path.name, "size": path.stat().st_size}
+    if f in ("none", "file"):
+        return {"file_name": path.name, "size": path.stat().st_size, "path": str(path)}
     if f == "json":
         text = path.read_text(encoding="utf-8")
         return json.loads(text)
@@ -104,8 +129,8 @@ def _parse_output_file(path: Path, fmt: str) -> Any:
         if not text.strip():
             raise ValueError(f"Empty CSV output file: {path.name}")
         return [dict(r) for r in csv.DictReader(text.splitlines())]
-    if f == "md":
-        return path.read_text(encoding="utf-8")
+    if f in ("md", "text"):
+        return path.read_text(encoding="utf-8", errors="replace")
     if f == "xlsx":
         import openpyxl
 
@@ -120,6 +145,17 @@ def _parse_output_file(path: Path, fmt: str) -> Any:
         headers = [str(h if h is not None else f"col_{i}") for i, h in enumerate(rows[0])]
         return [{headers[i]: (r[i] if i < len(r) else None) for i in range(len(headers))} for r in rows[1:]]
     return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _map_exit_code_to_port(rc: int, spec: dict[str, Any]) -> str:
+    """Map subprocess exit code using per-tool ok / warn / block lists in tools.toml."""
+    if rc in (spec.get("ok") or [0]):
+        return "ok"
+    if rc in (spec.get("warn") or [1]):
+        return "warn"
+    if rc in (spec.get("block") or [2]):
+        return "blocked"
+    return "error"
 
 
 async def execute_allowlisted_tool(
@@ -158,9 +194,18 @@ async def execute_allowlisted_tool(
         if items:
             _write_csv(in_csv, items)
 
+        from datetime import datetime, timezone
+
+        TOOLS_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+        today_str = str(first_item.get("today") or datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+
         subs: dict[str, str] = {
             "{python}": sys.executable,
             "{run_dir}": str(run_dir),
+            "{data}": str(TOOLS_DATA_DIR),
+            "{workspace}": str(WORKSPACE_DIR),
+            "{today}": today_str,
             "{input_json}": str(in_json),
             "{input_csv}": str(in_csv),
             "{output_json}": str(out_json),
@@ -168,7 +213,7 @@ async def execute_allowlisted_tool(
             "{output_md}": str(out_md),
         }
 
-        # U1: Materialize declared inputs into run_dir
+        # U1 + Real Tools: Materialize declared inputs into run_dir (items:json, items:csv, binary:<prop>, config:<name>, path)
         for inp in spec.get("inputs") or []:
             if not isinstance(inp, dict) or not inp.get("name"):
                 continue
@@ -191,27 +236,37 @@ async def execute_allowlisted_tool(
                     shutil.copyfile(bsrc, dest)
                     subs[f"{{in.{iname}}}"] = str(dest)
                 else:
-                    # Missing binary input -> write empty marker path (tool sees missing/empty -> fails safe!)
                     dest = run_dir / f"in_{iname}_missing"
                     subs[f"{{in.{iname}}}"] = str(dest)
+            elif src_kind.startswith("config:"):
+                cfg_name = src_kind.split(":", 1)[1].strip()
+                override = str(first_item.get(iname) or "").strip()
+                if override and Path(override).exists():
+                    subs[f"{{in.{iname}}}"] = str(Path(override).resolve())
+                else:
+                    ws_candidate = (WORKSPACE_DIR / cfg_name).resolve()
+                    if WORKSPACE_DIR.resolve() not in ws_candidate.parents and ws_candidate != WORKSPACE_DIR.resolve():
+                        raise ValueError(f"Config input '{cfg_name}' escapes workspace directory")
+                    subs[f"{{in.{iname}}}"] = str(ws_candidate)
             elif src_kind == "path":
                 raw_path = str(first_item.get(iname) or first_item.get("path") or "").strip()
                 subs[f"{{in.{iname}}}"] = raw_path or str(run_dir / f"in_{iname}_missing")
 
-        # U1: Map declared output file paths inside run_dir
-        declared_outputs: list[tuple[str, Path, str]] = []
+        # U1 + Real Tools: Map declared output file paths inside run_dir (supports optional outputs)
+        declared_outputs: list[tuple[str, Path, str, bool]] = []
         for out_spec in spec.get("outputs") or []:
             if not isinstance(out_spec, dict) or not out_spec.get("name"):
                 continue
             oname = str(out_spec["name"])
             rel_path = str(out_spec.get("path") or f"out_{oname}.json").lstrip("/\\")
             parse_fmt = str(out_spec.get("parse") or "json")
+            is_optional = bool(out_spec.get("optional", False))
             opath = (run_dir / rel_path).resolve()
             if run_dir.resolve() not in opath.parents and opath != run_dir.resolve():
                 raise ValueError(f"Declared tool output '{rel_path}' escapes run_dir")
             opath.parent.mkdir(parents=True, exist_ok=True)
             subs[f"{{out.{oname}}}"] = str(opath)
-            declared_outputs.append((oname, opath, parse_fmt))
+            declared_outputs.append((oname, opath, parse_fmt, is_optional))
 
         argv = [_render_arg(part, subs, first_item) for part in spec["command"]]
         child_env = _build_restricted_env(spec.get("env_allow") or [])
@@ -254,17 +309,18 @@ async def execute_allowlisted_tool(
         output_errors: list[str] = []
 
         if declared_outputs:
-            for oname, opath, parse_fmt in declared_outputs:
+            for oname, opath, parse_fmt, is_optional in declared_outputs:
                 if not opath.exists():
-                    output_errors.append(f"Expected output '{oname}' ({opath.name}) was not created")
+                    if not is_optional:
+                        output_errors.append(f"Expected output '{oname}' ({opath.name}) was not created")
                     continue
                 try:
                     parsed = _parse_output_file(opath, parse_fmt)
                     outputs_map[oname] = parsed
                     if parsed_output is None:
                         parsed_output = parsed
-                    if execution_id:
-                        binaries_out[oname] = save_binary(execution_id, opath.read_bytes(), opath.name)
+                    if execution_id or parse_fmt.strip().lower() == "file":
+                        binaries_out[oname] = save_binary(execution_id or "adhoc", opath.read_bytes(), opath.name)
                 except Exception as exc:
                     output_errors.append(f"Failed to parse output '{oname}' ({parse_fmt}): {exc}")
         else:
@@ -285,13 +341,13 @@ async def execute_allowlisted_tool(
                 try:
                     parsed_output = json.loads(stdout)
                 except ValueError:
-                    parsed_output = None
+                    parsed_output = stdout if spec.get("output_format") == "text" else None
 
-        # Fail safe: missing or unparseable output routes to error, NEVER ok!
+        # Fail safe: missing or unparseable required output routes to error, NEVER ok!
         if output_errors:
             port = "error"
         else:
-            port = "ok" if rc == 0 else ("warn" if rc == 1 else ("blocked" if rc == 2 else "error"))
+            port = _map_exit_code_to_port(rc, spec)
 
         result_item: dict[str, Any] = {
             "tool": tool_name,

@@ -113,7 +113,8 @@ inputs = [{name = "entity", from = "items:json"}]
 outputs = [{name = "report", path = "kyc_report.json", parse = "json"}]
 
 [tools.meeting_brief]
-description = "Extracts structured briefs and action items from client meeting notes (0=ok, 1=warn, 2=blocked)."
+description = "Test fixture (demo stand-in): Extracts structured briefs and action items from client meeting notes."
+demo_fixture = true
 command = ["{python}", "scripts/workbench_tools/workbench_cli.py", "--tool", "meeting_brief", "--input", "{in.notes}", "--output", "{out.report}"]
 cwd = "."
 timeout_s = 30
@@ -121,3 +122,254 @@ side_effects = false
 env_allow = []
 inputs = [{name = "notes", from = "items:json"}]
 outputs = [{name = "report", path = "meeting_brief.json", parse = "json"}]
+
+# ==============================================================================
+# REAL PUBLISHED WORKBENCH CLI TOOLS (github.com/sihlangu-mthembu/<repo>)
+# Install with: pip install git+https://github.com/sihlangu-mthembu/<repo>.git
+# Per-tool exit codes are mapped explicitly via ok / warn / block lists.
+# ==============================================================================
+
+[tools.real_custodian_recon]
+description = "Real custodian-recon CLI: reconciles internal vs custodian positions & cash with SQLite ageing (0=clean, 1=open breaks, 2=escalated)."
+command = ["{cli:custodian-recon}", "--ours", "{in.ours}", "--custodian", "{in.custodian}", "--db", "{data}/custodian_breaks.db", "--today", "{today}"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "ours", from = "path"},
+  {name = "custodian", from = "path"},
+]
+
+[tools.real_recon_3way]
+description = "Real recon-3way CLI: three-way books/custodian/manager reconciliation proving root cause of every break."
+command = ["{cli:recon-3way}", "--books", "{in.books}", "--custodian", "{in.custodian}", "--manager", "{in.manager}", "--as-of", "{today}"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "books", from = "path"},
+  {name = "custodian", from = "path"},
+  {name = "manager", from = "path"},
+]
+
+[tools.real_unit_price_check]
+description = "Real unit-price-check CLI: rebuilds published unit prices from sleeve returns, FX and class fees."
+command = ["{cli:unit-price-check}", "--prices", "{in.prices}", "--sleeves", "{in.sleeves}", "--fx", "{in.fx}", "--classes", "{in.classes}"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "prices", from = "path"},
+  {name = "sleeves", from = "path"},
+  {name = "fx", from = "path"},
+  {name = "classes", from = "config:up_classes.toml"},
+]
+
+[tools.real_fee_verifier]
+description = "Real fee-verifier CLI: recalculates manager invoices against tiered sliding scales, HWM performance fees & VAT (0=ok, 1=flagged)."
+command = ["{cli:fee-verifier}", "{in.batch}", "--brief"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [{name = "batch", from = "path"}]
+
+[tools.real_reporting_kit]
+description = "Real reporting-kit CLI: builds checked Excel/Word/PPTX client pack with evalgate figure tracing (0=FINAL, 1=DRAFT, 2=CHECK_FAILED)."
+command = ["{cli:reporting-kit}", "run", "{in.settings}"]
+cwd = "."
+timeout_s = 180
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [{name = "settings", from = "config:settings.toml"}]
+
+[tools.real_pack_check]
+description = "Real pack-check CLI: verifies snapshot ID consistency across workbook, Word and PowerPoint pack files."
+command = ["{cli:pack-check}", "--workbook", "{in.workbook}", "--files", "{in.files}"]
+cwd = "."
+timeout_s = 60
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "workbook", from = "path"},
+  {name = "files", from = "path"},
+]
+
+[tools.real_mandate_check]
+description = "Real mandate-check CLI: Regulation 28 Table 1 & client mandate limits with multi-level fund look-through (0=pass, 1=breach/review, 2=data problem)."
+command = ["{cli:mandate-check}", "{in.holdings}", "--rules", "{in.rules}", "--lookthrough", "{in.lookthrough}"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "holdings", from = "path"},
+  {name = "rules", from = "config:reg28.toml"},
+  {name = "lookthrough", from = "path"},
+]
+
+[tools.real_pm_docs]
+description = "Real pm-docs CLI: reads private-markets capital calls, distributions & statements into a checked ledger (0=clean, 1=review/breaks)."
+command = ["{cli:pm-docs}", "--fx", "{in.fx}", "process", "{in.inbox}", "--recorded", "{in.answers}"]
+cwd = "."
+timeout_s = 180
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "fx", from = "path"},
+  {name = "inbox", from = "path"},
+  {name = "answers", from = "path"},
+]
+
+[tools.real_pm_cashflow_forecast]
+description = "Real pm-forecast CLI: forecasts private-markets calls, distributions, NAV & liquidity coverage."
+command = ["{cli:pm-forecast}", "{in.book}", "--ledger", "{in.ledger}"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "book", from = "config:book.toml"},
+  {name = "ledger", from = "path"},
+]
+
+[tools.real_extractkit]
+description = "Real extractkit CLI: grounded document extraction checking every value against its page quote (0=auto, 2=review)."
+command = ["{cli:extractkit}", "extract", "{in.document}", "--type", "{item.doc_type}", "--answer", "{in.answer}"]
+cwd = "."
+timeout_s = 120
+output_format = "json"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "document", from = "path"},
+  {name = "answer", from = "path"},
+]
+
+[tools.real_feed_intake]
+description = "Real feed-intake CLI: validates, deduplicates & quarantines incoming holdings files."
+command = ["{cli:intake}", "load", "{in.file}", "--provider", "{item.provider}"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [{name = "file", from = "path"}]
+
+[tools.real_data_quality_monitor]
+description = "Real dq-monitor CLI: checks custodian/vendor prices, holdings & rates feeds for staleness and jumps."
+command = ["{cli:dq-monitor}", "{in.feeds}"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [{name = "feeds", from = "config:feeds.toml"}]
+
+[tools.real_index_calc]
+description = "Real idx calc CLI: calculates rules-based indices with divisor continuity & committee hold gate."
+command = ["{cli:idx}", "calc", "{in.rules}", "--data", "{in.data_dir}", "--out", "{run_dir}/idx_out"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "rules", from = "config:idx_rules.toml"},
+  {name = "data_dir", from = "path"},
+]
+
+[tools.real_ldi_risk]
+description = "Real ldi risk CLI: SA nominal/real curves, pension liability valuation & hedge ratio monitoring."
+command = ["{cli:ldi}", "risk", "--market", "{in.market}", "--date", "{today}", "--book", "{in.book}", "--liabilities", "{in.liabilities}"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [
+  {name = "market", from = "config:market.toml"},
+  {name = "book", from = "config:ldi_book.toml"},
+  {name = "liabilities", from = "path"},
+]
+
+[tools.real_reg_watch]
+description = "Real reg-watch CLI: scans regulator & issuer updates routing HIGH priority compliance items."
+command = ["{cli:reg-watch}", "{in.sources}"]
+cwd = "."
+timeout_s = 120
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [{name = "sources", from = "config:sources.toml"}]
+
+[tools.real_pipeline]
+description = "Real pipeline CLI: runs nightly dependency-ordered tool pipeline and outputs summary.md (0=done, 1=warn, 2=blocked, 3=failed)."
+command = ["{cli:pipeline}", "run", "{in.pipeline}", "--out", "{out.summary}"]
+cwd = "."
+timeout_s = 300
+output_format = "text"
+side_effects = false
+env_allow = []
+ok = [0]
+warn = [1]
+block = [2]
+inputs = [{name = "pipeline", from = "config:pipeline.toml"}]
+outputs = [{name = "summary", path = "summary.md", parse = "text", optional = true}]

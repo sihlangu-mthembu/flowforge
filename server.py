@@ -27,6 +27,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import flowforge.nodes as ff_nodes
+from flowforge.auth import (
+    SESSION_COOKIE_NAME,
+    build_entra_authorize_url,
+    compute_item_version,
+    create_signed_session_token,
+    entra_config,
+    is_entra_configured,
+    resolve_request_identity,
+)
 from flowforge.binary import resolve_binary_ref, save_binary
 from flowforge.calendar_sa import is_business_calendar_due, preview_next_run_dates
 from flowforge.diffing import diff_workflow_versions
@@ -34,7 +43,7 @@ from flowforge.drafter import draft_workflow_from_prompt
 from flowforge.engine import TRIGGER_TYPES, maybe_trigger_error_workflow, run_single_node, run_workflow
 from flowforge.evals import run_workflow_evals
 from flowforge.evidence import build_evidence_pack_zip
-from flowforge.exporter import export_workflow_to_python
+from flowforge.exporter import export_workflow_to_databricks, export_workflow_to_python
 from flowforge.expressions import ExpressionError, resolve_value
 from flowforge.governance import instantiate_template, run_workflow_backfill
 from flowforge.importer import import_n8n_workflow
@@ -1209,20 +1218,53 @@ async def post_resume_wait(ex_id: str, token: str, request: Request):
         decision = str(data.get("decision") or "approved").strip().lower()
         if decision not in ("approved", "rejected"):
             decision = "rejected" if decision in ("reject", "deny", "denied", "no", "false") else "approved"
-        approver = str(data.get("approver") or "Local Approver").strip()
+
+        # Step 2: Take identity from Entra ID sign-in when authenticated; locally fall back to OS user ('local, not four-eyes').
+        ident = resolve_request_identity(request, store.signing_key())
+        typed_approver = str(data.get("approver") or "").strip()
+        if ident["source"] == "entra_id":
+            approver = ident["email"] or ident["name"]
+            approver_id = ident["user_id"]
+            identity_source = "entra_id"
+            identity_label = "Entra ID verified"
+        else:
+            approver = typed_approver if typed_approver and typed_approver != "Local Approver" else ident["name"]
+            approver_id = f"local:{approver.lower()}"
+            identity_source = "local_os"
+            identity_label = "local, not four-eyes"
+
         comment = str(data.get("comment") or "").strip()
         channel = str(data.get("channel") or "web").strip()
         req_n = max(1, int(pending.get("required_approvers") or 1))
         started_by = (pending.get("started_by") or "").strip().lower()
 
-        if req_n > 1:
-            if not approver or approver == "Local Approver":
-                raise HTTPException(status_code=400, detail="Distinct named approver is required for four-eyes approval")
-            if started_by and approver.lower() == started_by:
+        prior_votes = store.list_approval_votes(token)
+        # Maker / editor cannot approve the run (enforced across both single and multi-approver rules!)
+        if decision == "approved" and started_by:
+            cand_ids = {approver.lower(), approver_id.lower(), ident["email"].lower(), ident["name"].lower()} - {""}
+            if started_by in cand_ids or f"local:{started_by}" in cand_ids or f"entra:{started_by}" in cand_ids:
                 raise HTTPException(status_code=403, detail="Four-eyes violation: initiator cannot approve their own request")
-            prior_votes = store.list_approval_votes(token)
-            if any(v["approver"].strip().lower() == approver.lower() for v in prior_votes):
-                raise HTTPException(status_code=409, detail="Duplicate vote: this approver has already voted")
+
+        # Anyone who previously edited the item cannot also approve it
+        if decision == "approved":
+            prior_editors = {
+                str(v.get("approver_id") or v.get("approver") or "").strip().lower()
+                for v in prior_votes
+                if v.get("edits") and v.get("decision") == "edited"
+            }
+            if approver_id.lower() in prior_editors or approver.lower() in prior_editors:
+                raise HTTPException(status_code=403, detail="Four-eyes violation: editor cannot approve an item they edited")
+
+        if req_n > 1:
+            if not typed_approver and ident["source"] != "entra_id":
+                raise HTTPException(status_code=400, detail="Distinct named approver or Entra ID sign-in is required for four-eyes approval")
+            prior_ids = {
+                str(v.get("approver_id") or v.get("approver") or "").strip().lower()
+                for v in prior_votes
+            }
+            prior_names = {str(v.get("approver") or "").strip().lower() for v in prior_votes}
+            if approver_id.lower() in prior_ids or approver.lower() in prior_names:
+                raise HTTPException(status_code=409, detail="Duplicate vote: this person has already voted (counts once)")
 
         # Extract Edit-Before-Approve edits (from JSON `edits` dict or HTML form `edit__<field>`)
         edits: dict[str, Any] = dict(data.get("edits")) if isinstance(data.get("edits"), dict) else {}
@@ -1231,6 +1273,7 @@ async def post_resume_wait(ex_id: str, token: str, request: Request):
                 edits[k[6:]] = v
 
         first_it = (pending.get("items") or [{}])[0]
+        item_version = compute_item_version(pending.get("items") or [])
         if edits and isinstance(first_it, dict):
             base_fields = first_it.get("fields") if isinstance(first_it.get("fields"), dict) else first_it
             for fname, new_val in edits.items():
@@ -1253,17 +1296,25 @@ async def post_resume_wait(ex_id: str, token: str, request: Request):
             comment=comment,
             edits=edits,
             channel=channel,
+            approver_id=approver_id,
+            identity_source=identity_source,
+            identity_label=identity_label,
+            item_version=item_version,
         )
         all_votes = store.list_approval_votes(token)
         approved_votes = [v for v in all_votes if v["decision"] == "approved"]
+        distinct_approvers = {str(v.get("approver_id") or v.get("approver") or "").strip().lower() for v in approved_votes}
 
-        if decision == "approved" and len(approved_votes) < req_n:
+        if decision == "approved" and len(distinct_approvers) < req_n:
             return JSONResponse(
                 {
                     "status": "pending_more_approvals",
                     "execution_id": ex_id,
-                    "approvals_received": len(approved_votes),
+                    "approvals_received": len(distinct_approvers),
                     "required_approvers": req_n,
+                    "identity_source": identity_source,
+                    "identity_label": identity_label,
+                    "item_version": item_version,
                     "votes": all_votes,
                 },
                 status_code=202,
@@ -2260,6 +2311,91 @@ async def promote_draft_prompt_endpoint(prompt_id: str, body: PromptPublishIn):
         forced_by=forced_by,
     )
     return {"prompt": promoted, "eval_report": eval_report}
+
+
+# --- Step 2: Microsoft Entra ID SSO & Current Identity ---
+_entra_pkce_pending: dict[str, dict[str, Any]] = {}
+
+
+@app.get("/api/auth/me")
+def get_current_identity_endpoint(request: Request):
+    ident = resolve_request_identity(request, store.signing_key())
+    return {**ident, "entra_configured": is_entra_configured()}
+
+
+@app.get("/auth/entra/login")
+def entra_login_start():
+    if not is_entra_configured():
+        return JSONResponse(
+            {
+                "detail": "Microsoft Entra ID SSO is not configured locally. Set FLOWFORGE_ENTRA_TENANT_ID and FLOWFORGE_ENTRA_CLIENT_ID.",
+                "local_fallback": "local, not four-eyes",
+            },
+            status_code=501,
+        )
+    verifier = py_secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    state_tok = py_secrets.token_urlsafe(24)
+    _entra_pkce_pending[state_tok] = {"verifier": verifier, "created_at": time.time()}
+    url = build_entra_authorize_url(state_tok, challenge)
+    return JSONResponse({"authorize_url": url, "state": state_tok})
+
+
+@app.get("/auth/entra/callback")
+async def entra_login_callback(code: str = "", state: str = "", error: str = ""):
+    if error:
+        raise HTTPException(status_code=400, detail=f"Entra ID error: {error}")
+    pending = _entra_pkce_pending.pop(state, None)
+    if not pending or not code:
+        raise HTTPException(status_code=400, detail="Invalid or expired Entra ID OIDC state")
+    cfg = entra_config()
+    token_url = f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token"
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        r = await client.post(
+            token_url,
+            data={
+                "grant_type": "authorization_code",
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "code": code,
+                "redirect_uri": cfg["redirect_uri"],
+                "code_verifier": pending["verifier"],
+            },
+        )
+        r.raise_for_status()
+        tok = r.json()
+    id_tok = str(tok.get("id_token") or "")
+    parts = id_tok.split(".")
+    if len(parts) < 2:
+        raise HTTPException(status_code=400, detail="Invalid id_token returned by Entra ID")
+    pad = "=" * (-len(parts[1]) % 4)
+    claims = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8"))
+    email = str(claims.get("preferred_username") or claims.get("email") or "").strip().lower()
+    name = str(claims.get("name") or email).strip()
+    oid = str(claims.get("oid") or claims.get("sub") or email).strip()
+    signed = create_signed_session_token(store.signing_key(), email=email, name=name, oid=oid)
+    resp = HTMLResponse(
+        f"<body style='background:#090d16;color:#f1f5f9;font-family:sans-serif;padding:40px;text-align:center;'>"
+        f"<h2 style='color:#4ade80;'>✓ Signed in via Microsoft Entra ID</h2>"
+        f"<p>{html.escape(name)} ({html.escape(email)})</p>"
+        f"<a href='/' style='color:#fbbf24;'>Return to FlowForge Studio</a></body>"
+    )
+    resp.set_cookie(SESSION_COOKIE_NAME, signed, httponly=True, samesite="lax")
+    return resp
+
+
+# --- Step 4: Export Workflow as Databricks Notebook Job ---
+@app.get("/api/workflows/{wf_id}/export-databricks")
+def export_workflow_databricks_endpoint(wf_id: str, secret_scope: str = "flowforge"):
+    wf = store.get_workflow(wf_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    code = export_workflow_to_databricks(wf, secret_scope=secret_scope)
+    return PlainTextResponse(
+        code,
+        media_type="text/x-python",
+        headers={"Content-Disposition": f'attachment; filename="{wf_id}_databricks_job.py"'},
+    )
 
 
 if __name__ == "__main__":

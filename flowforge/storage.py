@@ -424,6 +424,15 @@ class Store:
             ):
                 if col_name not in pcols:
                     conn.execute(f"ALTER TABLE prompt_registry ADD COLUMN {col_name} {col_def}")
+            vcols = {r["name"] for r in conn.execute("PRAGMA table_info(approval_votes)").fetchall()}
+            for col_name, col_def in (
+                ("approver_id", "TEXT NOT NULL DEFAULT ''"),
+                ("identity_source", "TEXT NOT NULL DEFAULT 'local_os'"),
+                ("identity_label", "TEXT NOT NULL DEFAULT 'local, not four-eyes'"),
+                ("item_version", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in vcols:
+                    conn.execute(f"ALTER TABLE approval_votes ADD COLUMN {col_name} {col_def}")
 
     def signing_key(self) -> bytes:
         """Return server-held HMAC key bytes derived from the local vault key."""
@@ -1043,15 +1052,36 @@ class Store:
         comment: str = "",
         edits: dict[str, Any] | None = None,
         channel: str = "web",
+        approver_id: str = "",
+        identity_source: str = "local_os",
+        identity_label: str = "local, not four-eyes",
+        item_version: str = "",
     ) -> dict[str, Any]:
         now = _now()
+        aid = (approver_id or approver).strip()
         with self._conn() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO approval_votes (token, execution_id, approver, decision, comment, edits_json, channel, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO approval_votes (
+                    token, execution_id, approver, decision, comment, edits_json, channel,
+                    approver_id, identity_source, identity_label, item_version, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (token, execution_id, approver.strip(), decision.strip().lower(), comment, json.dumps(edits or {}), channel, now),
+                (
+                    token,
+                    execution_id,
+                    approver.strip(),
+                    decision.strip().lower(),
+                    comment,
+                    json.dumps(edits or {}),
+                    channel,
+                    aid,
+                    identity_source,
+                    identity_label,
+                    item_version,
+                    now,
+                ),
             )
             vid = cur.lastrowid
         return {
@@ -1059,6 +1089,10 @@ class Store:
             "token": token,
             "execution_id": execution_id,
             "approver": approver.strip(),
+            "approver_id": aid,
+            "identity_source": identity_source,
+            "identity_label": identity_label,
+            "item_version": item_version,
             "decision": decision.strip().lower(),
             "comment": comment,
             "edits": edits or {},
@@ -1069,20 +1103,27 @@ class Store:
     def list_approval_votes(self, token: str) -> list[dict[str, Any]]:
         with self._conn() as conn:
             rows = conn.execute("SELECT * FROM approval_votes WHERE token = ? ORDER BY id ASC", (token,)).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "token": r["token"],
-                "execution_id": r["execution_id"],
-                "approver": r["approver"],
-                "decision": r["decision"],
-                "comment": r["comment"],
-                "edits": json.loads(r["edits_json"] or "{}"),
-                "channel": r["channel"],
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
+        out = []
+        for r in rows:
+            keys = r.keys()
+            out.append(
+                {
+                    "id": r["id"],
+                    "token": r["token"],
+                    "execution_id": r["execution_id"],
+                    "approver": r["approver"],
+                    "approver_id": r["approver_id"] if "approver_id" in keys and r["approver_id"] else r["approver"],
+                    "identity_source": r["identity_source"] if "identity_source" in keys and r["identity_source"] else "local_os",
+                    "identity_label": r["identity_label"] if "identity_label" in keys and r["identity_label"] else "local, not four-eyes",
+                    "item_version": r["item_version"] if "item_version" in keys else "",
+                    "decision": r["decision"],
+                    "comment": r["comment"],
+                    "edits": json.loads(r["edits_json"] or "{}"),
+                    "channel": r["channel"],
+                    "created_at": r["created_at"],
+                }
+            )
+        return out
 
     def record_extraction_correction(
         self,

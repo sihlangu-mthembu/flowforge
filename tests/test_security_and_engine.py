@@ -188,7 +188,7 @@ class TestSecurityS1ToS5(unittest.TestCase):
 
                         auth_hdr = {"Authorization": "Bearer mcp_secret_xyz"}
 
-                        # 3) tools/list returns ONLY workflows with mcp_exposed=true AND derives inputSchema from trigger
+                        # 3) tools/list returns authoring tools + ONLY workflows with mcp_exposed=true, deriving inputSchema from trigger
                         r_list = client.post(
                             "/mcp",
                             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -196,8 +196,9 @@ class TestSecurityS1ToS5(unittest.TestCase):
                         )
                         self.assertEqual(r_list.status_code, 200)
                         tools = r_list.json()["result"]["tools"]
-                        self.assertEqual([t["name"] for t in tools], ["wf_mcp_calc"])
-                        schema = tools[0]["inputSchema"]
+                        wf_tools = [t for t in tools if t["name"].startswith("wf_")]
+                        self.assertEqual([t["name"] for t in wf_tools], ["wf_mcp_calc"])
+                        schema = wf_tools[0]["inputSchema"]
                         self.assertEqual(schema["type"], "object")
                         self.assertEqual(schema["properties"]["customer"]["type"], "string")
                         self.assertEqual(schema["properties"]["amount"]["type"], "integer")

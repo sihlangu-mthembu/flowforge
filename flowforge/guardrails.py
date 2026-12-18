@@ -74,7 +74,16 @@ def inspect_guardrails(
     findings: list[str] = []
     pii_found: list[str] = []
     blocked_reasons: list[str] = []
-    masked = text
+    masked = text or ""
+    if not masked.strip():
+        return {
+            "port": "flag",
+            "status": "flag",
+            "masked_text": "",
+            "pii_found": [],
+            "findings": ["Empty or missing input text; failing safe to flag."],
+            "blocked_reasons": [],
+        }
 
     # 1. South African ID numbers (Luhn validated)
     def _mask_sa_id(m: re.Match[str]) -> str:

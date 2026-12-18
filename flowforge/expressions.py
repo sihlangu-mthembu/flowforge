@@ -589,3 +589,36 @@ def resolve_value(
             for k, v in value.items()
         }
     return value
+
+
+def validate_expression_template(value: Any) -> list[str]:
+    """Statically validate all {{ ... }} expressions inside a string/list/dict without executing them."""
+    errors: list[str] = []
+    if isinstance(value, str):
+        # Detect unbalanced {{ or }} outside valid matches
+        stripped_matches = EXPR_RE.sub("", value)
+        if "{{" in stripped_matches or "}}" in stripped_matches:
+            errors.append("Unbalanced '{{' or '}}' expression delimiter")
+        for m in EXPR_RE.finditer(value):
+            raw_expr = m.group(1).strip()
+            if not raw_expr:
+                continue
+            if len(raw_expr) > MAX_EXPR_LEN:
+                errors.append(f"Expression exceeds max length ({MAX_EXPR_LEN})")
+                continue
+            rewritten = _transpile_js_ternary(_rewrite_dollar_vars(raw_expr))
+            try:
+                parsed = ast.parse(rewritten, mode="eval")
+            except SyntaxError as exc:
+                errors.append(f"Unparseable expression `{{{{ {raw_expr} }}}}`: {exc.msg}")
+                continue
+            node_count = sum(1 for _ in ast.walk(parsed))
+            if node_count > MAX_AST_NODES:
+                errors.append(f"Expression `{{{{ {raw_expr} }}}}` too complex ({node_count} AST nodes)")
+    elif isinstance(value, list):
+        for v in value:
+            errors.extend(validate_expression_template(v))
+    elif isinstance(value, dict):
+        for v in value.values():
+            errors.extend(validate_expression_template(v))
+    return errors

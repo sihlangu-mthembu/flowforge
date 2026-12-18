@@ -134,8 +134,8 @@ class TestBeyondN8nA4A6Phase6(unittest.TestCase):
                         self.assertEqual(init_r["result"]["serverInfo"]["name"], "FlowForge")
 
                         list_r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, headers=mcp_hdr).json()
-                        tool_names = {t["name"] for t in list_r["result"]["tools"]}
-                        self.assertEqual(tool_names, {"wf_reconcile_and_summarize"})
+                        wf_tool_names = {t["name"] for t in list_r["result"]["tools"] if t["name"].startswith("wf_")}
+                        self.assertEqual(wf_tool_names, {"wf_reconcile_and_summarize"})
 
                         call_r = client.post(
                             "/mcp",

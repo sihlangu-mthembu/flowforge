@@ -130,6 +130,33 @@ def lint_workflow(workflow: dict[str, Any]) -> dict[str, Any]:
                 "message": f"Webhook trigger '{name}' is marked public=true with no webhook_secret / HMAC auth.",
             })
 
+        # Rule 7 (U2): Warn when IF/Switch treats a missing field as false/fallback and passes it downstream
+        if ntype == "if_branch":
+            op = str(cfg.get("operator") or "gt").lower()
+            if op != "exists" and "false" in outgoing_handles.get(nid, set()):
+                anc = _ancestors(nid, edges)
+                has_exists_guard = any(
+                    by_id[a].get("type") == "if_branch" and str((by_id[a].get("config") or {}).get("operator") or "").lower() == "exists"
+                    for a in anc
+                    if a in by_id
+                )
+                if not has_exists_guard:
+                    issues.append({
+                        "severity": "warning",
+                        "rule": "unchecked_empty",
+                        "node_id": nid,
+                        "node_name": name,
+                        "message": f"If Branch '{name}' ({op}) routes its 'false' branch downstream without checking field existence first; missing data may silently pass.",
+                    })
+        elif ntype == "switch" and "fallback" in outgoing_handles.get(nid, set()):
+            issues.append({
+                "severity": "warning",
+                "rule": "unchecked_empty",
+                "node_id": nid,
+                "node_name": name,
+                "message": f"Switch '{name}' routes missing/unknown values down 'fallback'; ensure missing fields route to review rather than auto-pass.",
+            })
+
     errors = [i for i in issues if i["severity"] == "error"]
     warnings = [i for i in issues if i["severity"] == "warning"]
     return {

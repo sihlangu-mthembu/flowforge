@@ -483,14 +483,24 @@
   </div>
 </div>
 
-<!-- Workflow Version History Modal (E8) -->
+<!-- Workflow Version History & Diff Modal (E8 + v2 Diff View) -->
 <div class="modal-bg" id="modal-versions">
-  <div class="modal" style="width:580px;">
+  <div class="modal" style="width:740px;max-height:85vh;display:flex;flex-direction:column;">
     <div class="modal-head">
-      <span>Workflow Version History (Rollback)</span>
+      <span>Workflow Version History &amp; Diff</span>
       <button class="btn" onclick="closeModal('modal-versions')">✕</button>
     </div>
-    <div class="modal-body" id="versions-list"></div>
+    <div class="modal-body" style="overflow:auto;">
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;padding:8px 10px;background:rgba(15,23,42,.55);border:1px solid var(--border);border-radius:8px;">
+        <span style="font-size:11.5px;color:var(--muted);">Compare:</span>
+        <select id="diff-from" style="padding:4px 8px;font-size:12px;"></select>
+        <span style="color:var(--muted);">→</span>
+        <select id="diff-to" style="padding:4px 8px;font-size:12px;"></select>
+        <button class="btn btn-primary" id="btn-run-diff" style="padding:4px 10px;font-size:11.5px;">Diff Versions</button>
+      </div>
+      <div id="version-diff-box" style="display:none;margin-bottom:12px;padding:10px 12px;background:#070b13;border:1px solid rgba(245,158,11,.35);border-radius:9px;font-size:12px;"></div>
+      <div id="versions-list"></div>
+    </div>
   </div>
 </div>
 
@@ -1825,17 +1835,76 @@ document.getElementById('quick-k-input').onkeydown = (e) => {
   }
 };
 
+async function renderVersionDiff(fromVer, toVer) {
+  const box = document.getElementById('version-diff-box');
+  if (!state.current || !fromVer) return;
+  const qs = toVer ? `from_version=${fromVer}&to_version=${toVer}` : `from_version=${fromVer}`;
+  const d = await api(`/api/workflows/${state.current.id}/diff?${qs}`);
+  box.style.display = 'block';
+  const parts = [`<div style="margin-bottom:8px;"><strong>Diff v${d.from_version} → v${d.to_version}:</strong> <span style="color:var(--amber-lt);">${escapeHtml(d.summary)}</span></div>`];
+  if (!d.has_changes) {
+    parts.push(`<div style="color:var(--muted);">Versions are identical.</div>`);
+  } else {
+    if (d.nodes_added.length) {
+      parts.push(`<div style="color:#4ade80;margin:4px 0;"><strong>+ Added Nodes:</strong> ${d.nodes_added.map(n => `<code>${escapeHtml(n.id)}</code> (${escapeHtml(n.type)})`).join(', ')}</div>`);
+    }
+    if (d.nodes_removed.length) {
+      parts.push(`<div style="color:#f87171;margin:4px 0;"><strong>- Removed Nodes:</strong> ${d.nodes_removed.map(n => `<code>${escapeHtml(n.id)}</code> (${escapeHtml(n.type)})`).join(', ')}</div>`);
+    }
+    if (d.nodes_modified.length) {
+      parts.push(`<div style="color:#fbbf24;margin-top:6px;"><strong>~ Modified Nodes:</strong></div>`);
+      for (const m of d.nodes_modified) {
+        const cfgLines = Object.entries(m.config_changes || {}).map(([k, ch]) =>
+          `<div style="margin-left:14px;font-family:monospace;font-size:11px;">${escapeHtml(k)}: <span style="color:#f87171;">${escapeHtml(JSON.stringify(ch.before))}</span> → <span style="color:#4ade80;">${escapeHtml(JSON.stringify(ch.after))}</span></div>`
+        ).join('');
+        const propLines = Object.entries(m.property_changes || {}).map(([k, ch]) =>
+          `<div style="margin-left:14px;font-family:monospace;font-size:11px;">${escapeHtml(k)}: <span style="color:#f87171;">${escapeHtml(JSON.stringify(ch.before))}</span> → <span style="color:#4ade80;">${escapeHtml(JSON.stringify(ch.after))}</span></div>`
+        ).join('');
+        parts.push(`<div style="margin:4px 0 6px 6px;"><code>${escapeHtml(m.id)}</code> (${escapeHtml(m.name || m.type)})${cfgLines}${propLines}</div>`);
+      }
+    }
+    if (d.edges_added.length) {
+      parts.push(`<div style="color:#4ade80;margin:4px 0;"><strong>+ Added Edges:</strong> ${d.edges_added.map(e => `<code>${escapeHtml(e.source)}:${escapeHtml(e.sourceHandle)} → ${escapeHtml(e.target)}</code>`).join(', ')}</div>`);
+    }
+    if (d.edges_removed.length) {
+      parts.push(`<div style="color:#f87171;margin:4px 0;"><strong>- Removed Edges:</strong> ${d.edges_removed.map(e => `<code>${escapeHtml(e.source)}:${escapeHtml(e.sourceHandle)} → ${escapeHtml(e.target)}</code>`).join(', ')}</div>`);
+    }
+    const mkeys = Object.keys(d.metadata_changes || {});
+    if (mkeys.length) {
+      parts.push(`<div style="color:#93c5fd;margin:4px 0;"><strong>Metadata changed:</strong> ${mkeys.map(k => `<code>${escapeHtml(k)}</code>`).join(', ')}</div>`);
+    }
+  }
+  box.innerHTML = parts.join('');
+}
+
 async function openVersionsModal() {
   if (!state.current) return;
   closeModal('modal-wf-settings');
   closeModal('modal-history');
   openModal('modal-versions');
+  const box = document.getElementById('version-diff-box');
+  box.style.display = 'none';
   const data = await api(`/api/workflows/${state.current.id}/versions`);
   const list = document.getElementById('versions-list');
+  const selFrom = document.getElementById('diff-from');
+  const selTo = document.getElementById('diff-to');
+  selFrom.innerHTML = '';
+  selTo.innerHTML = '';
   if (!data.versions.length) {
     list.innerHTML = `<div class="empty-state">No saved versions yet.</div>`;
     return;
   }
+  const latestVer = data.versions[0].version_num;
+  for (const v of data.versions) {
+    selFrom.add(new Option(`v${v.version_num} — ${v.summary}`, v.version_num));
+    selTo.add(new Option(`v${v.version_num} — ${v.summary}`, v.version_num));
+  }
+  if (data.versions.length >= 2) {
+    selFrom.value = String(data.versions[1].version_num);
+    selTo.value = String(latestVer);
+  }
+  document.getElementById('btn-run-diff').onclick = () => renderVersionDiff(Number(selFrom.value), Number(selTo.value));
+
   list.innerHTML = '';
   for (const v of data.versions) {
     const row = document.createElement('div');
@@ -1846,9 +1915,17 @@ async function openVersionsModal() {
         <strong>v${v.version_num}</strong> · <span style="color:var(--amber-lt);">${escapeHtml(v.summary)}</span>
         <div style="font-size:11px;color:var(--muted);">${v.created_at} · by ${escapeHtml(v.author)}</div>
       </div>
-      <button class="btn" style="padding:4px 9px;font-size:11px;">Rollback</button>`;
-    row.querySelector('button').onclick = async () => {
-      const restored = await api(`/api/workflows/${state.current.id}/rollback/${v.version_num}`, { method: 'POST' });
+      <div style="display:flex;gap:6px;">
+        <button class="btn btn-diff-row" style="padding:4px 8px;font-size:11px;">Diff → v${latestVer}</button>
+        <button class="btn btn-rb-row" style="padding:4px 9px;font-size:11px;">Rollback</button>
+      </div>`;
+    row.querySelector('.btn-diff-row').onclick = () => {
+      selFrom.value = String(v.version_num);
+      selTo.value = String(latestVer);
+      renderVersionDiff(v.version_num, latestVer);
+    };
+    row.querySelector('.btn-rb-row').onclick = async () => {
+      const restored = await api(`/api/workflows/${state.current.id}/rollback/${v.version_num}`, { method: 'POST', body: '{}' });
       closeModal('modal-versions');
       await loadWorkflows(restored.id);
       toast(`Rolled back to v${v.version_num}`);

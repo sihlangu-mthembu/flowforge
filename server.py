@@ -28,6 +28,7 @@ from pydantic import BaseModel
 
 import flowforge.nodes as ff_nodes
 from flowforge.binary import resolve_binary_ref, save_binary
+from flowforge.diffing import diff_workflow_versions
 from flowforge.drafter import draft_workflow_from_prompt
 from flowforge.engine import TRIGGER_TYPES, maybe_trigger_error_workflow, run_single_node, run_workflow
 from flowforge.evals import run_workflow_evals
@@ -35,11 +36,15 @@ from flowforge.exporter import export_workflow_to_python
 from flowforge.expressions import ExpressionError, resolve_value
 from flowforge.importer import import_n8n_workflow
 from flowforge.linter import lint_workflow
+from flowforge.mcp_authoring import MCP_AUTHORING_TOOL_NAMES, MCP_AUTHORING_TOOL_SPECS, handle_mcp_authoring_tool
+from flowforge.narrative import build_run_narrative
 from flowforge.openapi_gen import generate_openapi_nodes, load_openapi_spec
 from flowforge.queue import JobQueue
+from flowforge.schemas import build_node_json_schema, render_nodes_docs_html
 from flowforge.seed import seed_if_empty
 from flowforge.storage import DEFAULT_DB, Store
 from flowforge.tools import load_tools_allowlist
+from flowforge.validator import is_draft_workflow, validate_workflow
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 store = Store(Path(os.getenv("FLOWFORGE_DB", str(DEFAULT_DB))))
@@ -242,6 +247,7 @@ class WorkflowPayload(BaseModel):
     description: str = ""
     active: bool = False
     mcp_exposed: bool | None = None
+    draft: bool | None = None
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     settings: dict[str, Any] = {}
@@ -281,6 +287,26 @@ def health():
 @app.get("/api/nodes")
 def list_nodes():
     return {"nodes": ff_nodes.NODE_CATALOG}
+
+
+@app.get("/api/nodes/{node_type}/schema")
+def get_node_schema_endpoint(node_type: str):
+    """Return full JSON Schema, defaults, expression fields, output port examples & example node."""
+    sch = build_node_json_schema(node_type)
+    if not sch:
+        raise HTTPException(status_code=404, detail=f"Unknown node type: {node_type}")
+    return sch
+
+
+@app.get("/docs/nodes", response_class=HTMLResponse)
+def nodes_docs_page():
+    """Auto-generated node reference docs built directly from GET /api/nodes/{type}/schema."""
+    return HTMLResponse(render_nodes_docs_html())
+
+
+@app.get("/api/authoring-audit")
+def list_authoring_audit_endpoint(workflow_id: str | None = None, limit: int = 50):
+    return {"entries": store.list_authoring_audit(workflow_id=workflow_id or None, limit=limit)}
 
 
 @app.get("/api/tools")
@@ -404,16 +430,47 @@ def get_workflow(wf_id: str):
     return wf
 
 
+@app.post("/api/workflows/validate")
+async def validate_workflow_endpoint(request: Request):
+    try:
+        raw = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}")
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=422, detail="Workflow payload must be a JSON object")
+    errs = validate_workflow(raw, for_run=False)
+    return {"valid": len(errs) == 0, "errors": errs}
+
+
 @app.post("/api/workflows")
 def create_workflow(payload: WorkflowPayload):
-    return store.save_workflow(payload.model_dump())
+    data = payload.model_dump()
+    errs = validate_workflow(data, for_run=False)
+    if errs and not is_draft_workflow(data):
+        return JSONResponse({"detail": "Workflow validation failed", "errors": errs}, status_code=422)
+    saved = store.save_workflow(data)
+    vers = store.list_workflow_versions(saved["id"], limit=1)
+    vnum = vers[0]["version_num"] if vers else 1
+    store.record_authoring_audit("api", "create_workflow", saved["id"], vnum, vers[0]["summary"] if vers else "Created")
+    if is_draft_workflow(saved):
+        return {**saved, "validation_errors": errs}
+    return saved
 
 
 @app.put("/api/workflows/{wf_id}")
 def update_workflow(wf_id: str, payload: WorkflowPayload):
     data = payload.model_dump()
     data["id"] = wf_id
-    return store.save_workflow(data)
+    errs = validate_workflow(data, for_run=False)
+    if errs and not is_draft_workflow(data):
+        return JSONResponse({"detail": "Workflow validation failed", "errors": errs}, status_code=422)
+    saved = store.save_workflow(data)
+    vers = store.list_workflow_versions(saved["id"], limit=1)
+    vnum = vers[0]["version_num"] if vers else 1
+    store.record_authoring_audit("api", "update_workflow", saved["id"], vnum, vers[0]["summary"] if vers else "Updated")
+    if is_draft_workflow(saved):
+        return {**saved, "validation_errors": errs}
+    return saved
 
 
 @app.delete("/api/workflows/{wf_id}")
@@ -430,12 +487,55 @@ def list_workflow_versions_endpoint(wf_id: str, limit: int = 50):
     return {"versions": store.list_workflow_versions(wf_id, limit=limit)}
 
 
+@app.get("/api/workflows/{wf_id}/diff")
+def diff_workflow_versions_endpoint(wf_id: str, from_version: int, to_version: int | None = None):
+    if not store.get_workflow(wf_id):
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    v1 = store.get_workflow_version(wf_id, from_version)
+    if not v1:
+        raise HTTPException(status_code=404, detail=f"Version v{from_version} not found")
+    if to_version is not None:
+        v2 = store.get_workflow_version(wf_id, to_version)
+        if not v2:
+            raise HTTPException(status_code=404, detail=f"Version v{to_version} not found")
+        snap2 = v2["snapshot"]
+        eff_to = to_version
+    else:
+        vers = store.list_workflow_versions(wf_id, limit=1)
+        eff_to = vers[0]["version_num"] if vers else from_version
+        v2 = store.get_workflow_version(wf_id, eff_to)
+        snap2 = v2["snapshot"] if v2 else v1["snapshot"]
+    return {"workflow_id": wf_id, "from_version": from_version, "to_version": eff_to, **diff_workflow_versions(v1["snapshot"], snap2)}
+
+
 @app.post("/api/workflows/{wf_id}/rollback/{version_num}")
 def rollback_workflow_endpoint(wf_id: str, version_num: int):
     restored = store.rollback_workflow(wf_id, version_num)
     if not restored:
         raise HTTPException(status_code=404, detail=f"Version v{version_num} not found for workflow {wf_id}")
+    vers = store.list_workflow_versions(wf_id, limit=1)
+    vnum = vers[0]["version_num"] if vers else 0
+    store.record_authoring_audit("api", "rollback_workflow", wf_id, vnum, f"Rolled back to v{version_num}")
     return restored
+
+
+def _resolve_run_with_payload(body: dict[str, Any]) -> Any:
+    """U4: Support explicit payload OR from_execution_id ('Run with…' past run trigger data)."""
+    if body.get("from_execution_id"):
+        prior = store.get_execution(str(body["from_execution_id"]))
+        if not prior:
+            raise HTTPException(status_code=404, detail=f"Source execution not found: {body['from_execution_id']}")
+        if prior.get("trigger_payload") is not None:
+            return prior["trigger_payload"]
+        # Fall back to first trigger node's saved output item
+        for rec in (prior.get("node_results") or {}).values():
+            if isinstance(rec, dict) and rec.get("type") in TRIGGER_TYPES:
+                outs = (rec.get("outputs") or {}).get("main") or []
+                if outs:
+                    return outs[0] if len(outs) == 1 else outs
+    if "payload" in body and body["payload"] is not None:
+        return body["payload"]
+    return None
 
 
 @app.post("/api/workflows/{wf_id}/run")
@@ -443,14 +543,18 @@ async def run_workflow_endpoint(wf_id: str, request: Request):
     wf = store.get_workflow(wf_id)
     if not wf:
         raise HTTPException(status_code=404, detail="Workflow not found")
+    val_errs = validate_workflow(wf, for_run=True)
+    if val_errs:
+        return JSONResponse({"detail": "Workflow cannot be run: validation failed", "errors": val_errs}, status_code=422)
     trigger_payload = None
     simulate = False
     try:
         body = await request.json()
         if isinstance(body, dict):
-            if "payload" in body:
-                trigger_payload = body["payload"]
+            trigger_payload = _resolve_run_with_payload(body)
             simulate = bool(body.get("simulate", False))
+    except HTTPException:
+        raise
     except Exception:
         pass
     run_timeout = (wf.get("settings") or {}).get("run_timeout_s")
@@ -475,14 +579,18 @@ async def run_workflow_stream_endpoint(wf_id: str, request: Request):
     wf = store.get_workflow(wf_id)
     if not wf:
         raise HTTPException(status_code=404, detail="Workflow not found")
+    val_errs = validate_workflow(wf, for_run=True)
+    if val_errs:
+        return JSONResponse({"detail": "Workflow cannot be run: validation failed", "errors": val_errs}, status_code=422)
     trigger_payload = None
     simulate = False
     try:
         body = await request.json()
         if isinstance(body, dict):
-            if "payload" in body:
-                trigger_payload = body["payload"]
+            trigger_payload = _resolve_run_with_payload(body)
             simulate = bool(body.get("simulate", False))
+    except HTTPException:
+        raise
     except Exception:
         pass
 
@@ -706,6 +814,14 @@ def get_execution(ex_id: str):
     if not ex:
         raise HTTPException(status_code=404, detail="Execution not found")
     return ex
+
+
+@app.get("/api/executions/{ex_id}/narrative")
+def get_execution_narrative(ex_id: str):
+    ex = store.get_execution(ex_id)
+    if not ex:
+        raise HTTPException(status_code=404, detail="Execution not found")
+    return {"execution_id": ex_id, "narrative": build_run_narrative(ex)}
 
 
 @app.post("/api/executions/{ex_id}/retry-from/{node_id}")
@@ -1060,6 +1176,10 @@ async def webhook_receiver(wf_id: str, request: Request):
             detail="Webhook requires authentication (set webhook_secret on trigger, or explicitly set public=true)",
         )
 
+    val_errs = validate_workflow(wf, for_run=True)
+    if val_errs:
+        return JSONResponse({"detail": "Workflow cannot be run: validation failed", "errors": val_errs}, status_code=422)
+
     pre_ex_id = f"ex_{uuid.uuid4().hex[:10]}"
     if is_multipart:
         form = await request.form()
@@ -1252,7 +1372,7 @@ async def mcp_server_endpoint(request: Request):
         }
 
     if method == "tools/list":
-        tools = []
+        tools: list[dict[str, Any]] = list(MCP_AUTHORING_TOOL_SPECS)
         for wf in store.list_workflows():
             if not _is_mcp_exposed(wf):
                 continue
@@ -1264,11 +1384,22 @@ async def mcp_server_endpoint(request: Request):
         return {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": tools}}
 
     if method == "tools/call":
-        wf_id = str(params.get("name") or "").strip()
+        tool_name = str(params.get("name") or "").strip()
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        wf = store.get_workflow(wf_id)
+        if tool_name in MCP_AUTHORING_TOOL_NAMES:
+            res = await handle_mcp_authoring_tool(
+                tool_name,
+                args,
+                store=store,
+                extract_final_output_fn=_extract_final_node_output,
+            )
+            return {"jsonrpc": "2.0", "id": rpc_id, "result": res}
+        wf = store.get_workflow(tool_name)
         if not wf or not _is_mcp_exposed(wf):
-            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": f"Workflow tool not found or not MCP-exposed: {wf_id}"}}
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": f"Workflow tool not found or not MCP-exposed: {tool_name}"}}
+        val_errs = validate_workflow(wf, for_run=True)
+        if val_errs:
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": "Workflow failed validation", "data": val_errs}}
         rec = await run_workflow(
             wf,
             store.get_secrets_map(),

@@ -179,6 +179,17 @@ CREATE TABLE IF NOT EXISTS poll_state (
     state_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS authoring_audit (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor       TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    version_num INTEGER NOT NULL DEFAULT 0,
+    summary     TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_wf ON authoring_audit (workflow_id, id DESC);
 """
 
 
@@ -330,12 +341,15 @@ class Store:
         settings = dict(data.get("settings")) if isinstance(data.get("settings"), dict) else dict(existing.get("settings", {}) if existing else {})
         if data.get("mcp_exposed") is not None:
             settings["mcp_exposed"] = bool(data["mcp_exposed"])
+        if data.get("draft") is not None:
+            settings["draft"] = bool(data["draft"])
         wf = {
             "id": wf_id,
             "name": str(data.get("name") or "Untitled Workflow"),
             "description": str(data.get("description") or ""),
             "active": bool(data.get("active", False)),
             "mcp_exposed": bool(settings.get("mcp_exposed", False)),
+            "draft": bool(settings.get("draft", False)),
             "nodes": data.get("nodes") or [],
             "edges": data.get("edges") or [],
             "settings": settings,
@@ -434,6 +448,7 @@ class Store:
             "description": row["description"],
             "active": bool(row["active"]),
             "mcp_exposed": bool(settings.get("mcp_exposed", False)),
+            "draft": bool(settings.get("draft", False)),
             "nodes": json.loads(row["nodes_json"]),
             "edges": json.loads(row["edges_json"]),
             "settings": settings,
@@ -1125,3 +1140,44 @@ class Store:
                 "INSERT OR REPLACE INTO poll_state (key, state_json, updated_at) VALUES (?, ?, ?)",
                 (key, json.dumps(state), _now()),
             )
+
+    # --- Authoring Audit Log (every API/MCP workflow change creates a version + audit entry) ---
+    def record_authoring_audit(
+        self,
+        actor: str,
+        action: str,
+        workflow_id: str,
+        version_num: int = 0,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        now = _now()
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO authoring_audit (actor, action, workflow_id, version_num, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (actor.strip() or "local", action.strip(), workflow_id.strip(), int(version_num or 0), str(summary or ""), now),
+            )
+            aid = cur.lastrowid
+        return {
+            "id": aid,
+            "actor": actor.strip() or "local",
+            "action": action.strip(),
+            "workflow_id": workflow_id.strip(),
+            "version_num": int(version_num or 0),
+            "summary": str(summary or ""),
+            "created_at": now,
+        }
+
+    def list_authoring_audit(self, workflow_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 50), 200))
+        with self._conn() as conn:
+            if workflow_id:
+                rows = conn.execute(
+                    "SELECT * FROM authoring_audit WHERE workflow_id = ? ORDER BY id DESC LIMIT ?",
+                    (workflow_id, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM authoring_audit ORDER BY id DESC LIMIT ?", (lim,)).fetchall()
+        return [dict(r) for r in rows]

@@ -8,11 +8,12 @@ from collections import defaultdict
 from typing import Any, Callable
 
 from flowforge.engine import maybe_trigger_error_workflow, run_workflow
+from flowforge.expressions import resolve_value
 from flowforge.storage import Store
 
 
 class JobQueue:
-    """Dispatches queued workflow executions from SQLite with per-workflow concurrency caps."""
+    """Dispatches queued workflow executions from SQLite with per-workflow & concurrency-key caps (E3 + E14)."""
 
     def __init__(self, store_getter: Callable[[], Store], global_max_jobs: int = 16) -> None:
         self._get_store = store_getter
@@ -20,6 +21,9 @@ class JobQueue:
         self.active_tasks: dict[str, asyncio.Task[Any]] = {}
         self.running_per_workflow: dict[str, int] = defaultdict(int)
         self.peak_per_workflow: dict[str, int] = defaultdict(int)
+        self.running_keys: set[tuple[str, str]] = set()
+        self.peak_per_key: dict[str, int] = defaultdict(int)
+        self.running_per_key: dict[str, int] = defaultdict(int)
         self.response_futures: dict[str, asyncio.Future[Any]] = {}
         self.done_futures: dict[str, asyncio.Future[Any]] = {}
         self._wakeup = asyncio.Event()
@@ -133,14 +137,28 @@ class JobQueue:
             max_conc = max(1, int((wf.get("settings") or {}).get("max_concurrency") or 4))
             if self.running_per_workflow[wf_id] >= max_conc:
                 continue
+            # E14: Concurrency key serialization (at most 1 run per resolved key at a time)
+            ck_tpl = str((wf.get("settings") or {}).get("concurrency_key") or "").strip()
+            ck_val: str | None = None
+            if ck_tpl:
+                raw_pl = json.loads(job["payload_json"]) if job.get("payload_json") else {}
+                item_pl = raw_pl if isinstance(raw_pl, dict) else {}
+                ck_val = str(resolve_value(ck_tpl, item_pl, {}, {}) or "").strip() or "_default"
+                if (wf_id, ck_val) in self.running_keys:
+                    continue
+                self.running_keys.add((wf_id, ck_val))
+                self.running_per_key[ck_val] += 1
+                if self.running_per_key[ck_val] > self.peak_per_key[ck_val]:
+                    self.peak_per_key[ck_val] = self.running_per_key[ck_val]
+
             store.mark_job_running(job["id"], job["execution_id"])
             self.running_per_workflow[wf_id] += 1
             if self.running_per_workflow[wf_id] > self.peak_per_workflow[wf_id]:
                 self.peak_per_workflow[wf_id] = self.running_per_workflow[wf_id]
-            task = asyncio.create_task(self._execute_job(job, wf))
+            task = asyncio.create_task(self._execute_job(job, wf, concurrency_key=ck_val))
             self.active_tasks[job["execution_id"]] = task
 
-    async def _execute_job(self, job: dict[str, Any], wf: dict[str, Any]) -> None:
+    async def _execute_job(self, job: dict[str, Any], wf: dict[str, Any], *, concurrency_key: str | None = None) -> None:
         store = self._get_store()
         ex_id = job["execution_id"]
         wf_id = job["workflow_id"]
@@ -206,6 +224,9 @@ class JobQueue:
         finally:
             self.active_tasks.pop(ex_id, None)
             self.running_per_workflow[wf_id] = max(0, self.running_per_workflow[wf_id] - 1)
+            if concurrency_key is not None:
+                self.running_keys.discard((wf_id, concurrency_key))
+                self.running_per_key[concurrency_key] = max(0, self.running_per_key[concurrency_key] - 1)
             self.response_futures.pop(ex_id, None)
             self.done_futures.pop(ex_id, None)
             self._wakeup.set()

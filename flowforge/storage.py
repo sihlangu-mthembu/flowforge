@@ -190,6 +190,48 @@ CREATE TABLE IF NOT EXISTS authoring_audit (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_auth_audit_wf ON authoring_audit (workflow_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS idempotency_ledger (
+    idem_key     TEXT PRIMARY KEY,
+    workflow_id  TEXT NOT NULL,
+    node_id      TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    action       TEXT NOT NULL DEFAULT '',
+    result_json  TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rate_limit_log (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    credential_id TEXT NOT NULL,
+    ts            REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rl_cred_ts ON rate_limit_log (credential_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS approval_votes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    token        TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    approver     TEXT NOT NULL,
+    decision     TEXT NOT NULL,
+    comment      TEXT NOT NULL DEFAULT '',
+    edits_json   TEXT NOT NULL DEFAULT '{}',
+    channel      TEXT NOT NULL DEFAULT 'web',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_votes_token ON approval_votes (token, id ASC);
+
+CREATE TABLE IF NOT EXISTS extraction_corrections (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    execution_id   TEXT NOT NULL,
+    workflow_id    TEXT NOT NULL,
+    field_name     TEXT NOT NULL,
+    original_json  TEXT NOT NULL,
+    corrected_json TEXT NOT NULL,
+    approver       TEXT NOT NULL,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_corr_wf ON extraction_corrections (workflow_id, id DESC);
 """
 
 
@@ -303,6 +345,18 @@ class Store:
             ecols = {r["name"] for r in conn.execute("PRAGMA table_info(executions)").fetchall()}
             if "trigger_payload_json" not in ecols:
                 conn.execute("ALTER TABLE executions ADD COLUMN trigger_payload_json TEXT")
+            wcols = {r["name"] for r in conn.execute("PRAGMA table_info(waits)").fetchall()}
+            for col_name, col_def in (
+                ("required_approvers", "INTEGER NOT NULL DEFAULT 1"),
+                ("started_by", "TEXT NOT NULL DEFAULT ''"),
+                ("editable_fields", "TEXT NOT NULL DEFAULT ''"),
+                ("sla_due_at", "TEXT"),
+                ("escalate_at", "TEXT"),
+                ("escalate_action", "TEXT NOT NULL DEFAULT 'none'"),
+                ("escalated", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in wcols:
+                    conn.execute(f"ALTER TABLE waits ADD COLUMN {col_name} {col_def}")
 
     def _load_or_create_fernet(self) -> Fernet:
         if self.key_path.exists():
@@ -797,6 +851,12 @@ class Store:
         form_fields: str = "",
         items: list[dict[str, Any]] | None = None,
         resume_at: str | None = None,
+        required_approvers: int = 1,
+        started_by: str = "",
+        editable_fields: str = "",
+        sla_due_at: str | None = None,
+        escalate_at: str | None = None,
+        escalate_action: str = "none",
     ) -> dict[str, Any]:
         now = _now()
         secret_vals = list(self.get_secrets_map().values())
@@ -806,8 +866,9 @@ class Store:
                 """
                 INSERT OR REPLACE INTO waits
                     (token, execution_id, workflow_id, node_id, node_type, mode,
-                     title, summary, form_fields, items_json, resume_at, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                     title, summary, form_fields, items_json, resume_at, status, created_at,
+                     required_approvers, started_by, editable_fields, sla_due_at, escalate_at, escalate_action, escalated)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, 0)
                 """,
                 (
                     token,
@@ -822,6 +883,12 @@ class Store:
                     json.dumps(clean_items),
                     resume_at,
                     now,
+                    max(1, int(required_approvers or 1)),
+                    str(started_by or ""),
+                    str(editable_fields or ""),
+                    sla_due_at,
+                    escalate_at,
+                    str(escalate_action or "none"),
                 ),
             )
         return self.get_wait(token) or {}
@@ -876,8 +943,132 @@ class Store:
             out["resumed_at"] = now
             return out
 
+    def list_due_escalations(self, now_iso: str | None = None) -> list[dict[str, Any]]:
+        cutoff = now_iso or _now()
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM waits
+                WHERE status = 'pending' AND escalated = 0 AND escalate_at IS NOT NULL AND escalate_at <= ?
+                ORDER BY escalate_at ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+            return [self._row_to_wait(r) for r in rows]
+
+    def mark_wait_escalated(self, token: str) -> None:
+        with self._conn() as conn:
+            conn.execute("UPDATE waits SET escalated = 1 WHERE token = ?", (token,))
+
+    def record_approval_vote(
+        self,
+        *,
+        token: str,
+        execution_id: str,
+        approver: str,
+        decision: str,
+        comment: str = "",
+        edits: dict[str, Any] | None = None,
+        channel: str = "web",
+    ) -> dict[str, Any]:
+        now = _now()
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO approval_votes (token, execution_id, approver, decision, comment, edits_json, channel, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (token, execution_id, approver.strip(), decision.strip().lower(), comment, json.dumps(edits or {}), channel, now),
+            )
+            vid = cur.lastrowid
+        return {
+            "id": vid,
+            "token": token,
+            "execution_id": execution_id,
+            "approver": approver.strip(),
+            "decision": decision.strip().lower(),
+            "comment": comment,
+            "edits": edits or {},
+            "channel": channel,
+            "created_at": now,
+        }
+
+    def list_approval_votes(self, token: str) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM approval_votes WHERE token = ? ORDER BY id ASC", (token,)).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "token": r["token"],
+                "execution_id": r["execution_id"],
+                "approver": r["approver"],
+                "decision": r["decision"],
+                "comment": r["comment"],
+                "edits": json.loads(r["edits_json"] or "{}"),
+                "channel": r["channel"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def record_extraction_correction(
+        self,
+        *,
+        execution_id: str,
+        workflow_id: str,
+        field_name: str,
+        original_value: Any,
+        corrected_value: Any,
+        approver: str,
+    ) -> dict[str, Any]:
+        now = _now()
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO extraction_corrections (execution_id, workflow_id, field_name, original_json, corrected_json, approver, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (execution_id, workflow_id, field_name, json.dumps(original_value), json.dumps(corrected_value), approver, now),
+            )
+            cid = cur.lastrowid
+        return {
+            "id": cid,
+            "execution_id": execution_id,
+            "workflow_id": workflow_id,
+            "field_name": field_name,
+            "original": original_value,
+            "corrected": corrected_value,
+            "approver": approver,
+            "created_at": now,
+        }
+
+    def list_extraction_corrections(self, workflow_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 100), 500))
+        with self._conn() as conn:
+            if workflow_id:
+                rows = conn.execute(
+                    "SELECT * FROM extraction_corrections WHERE workflow_id = ? ORDER BY id DESC LIMIT ?",
+                    (workflow_id, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM extraction_corrections ORDER BY id DESC LIMIT ?", (lim,)).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "execution_id": r["execution_id"],
+                "workflow_id": r["workflow_id"],
+                "field_name": r["field_name"],
+                "original": json.loads(r["original_json"]),
+                "corrected": json.loads(r["corrected_json"]),
+                "approver": r["approver"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
     @staticmethod
     def _row_to_wait(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "token": row["token"],
             "execution_id": row["execution_id"],
@@ -893,6 +1084,13 @@ class Store:
             "status": row["status"],
             "created_at": row["created_at"],
             "resumed_at": row["resumed_at"],
+            "required_approvers": int(row["required_approvers"]) if "required_approvers" in keys and row["required_approvers"] is not None else 1,
+            "started_by": row["started_by"] if "started_by" in keys else "",
+            "editable_fields": row["editable_fields"] if "editable_fields" in keys else "",
+            "sla_due_at": row["sla_due_at"] if "sla_due_at" in keys else None,
+            "escalate_at": row["escalate_at"] if "escalate_at" in keys else None,
+            "escalate_action": row["escalate_action"] if "escalate_action" in keys else "none",
+            "escalated": bool(row["escalated"]) if "escalated" in keys else False,
         }
 
     def list_executions(
@@ -1181,3 +1379,59 @@ class Store:
             else:
                 rows = conn.execute("SELECT * FROM authoring_audit ORDER BY id DESC LIMIT ?", (lim,)).fetchall()
         return [dict(r) for r in rows]
+
+    # --- E13: Idempotency Ledger (exactly-once side effects) ---
+    def check_idempotency(self, idem_key: str) -> dict[str, Any] | None:
+        key = idem_key.strip()
+        if not key:
+            return None
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM idempotency_ledger WHERE idem_key = ?", (key,)).fetchone()
+        if not row:
+            return None
+        return {
+            "idem_key": row["idem_key"],
+            "workflow_id": row["workflow_id"],
+            "node_id": row["node_id"],
+            "execution_id": row["execution_id"],
+            "action": row["action"],
+            "result": json.loads(row["result_json"] or "{}"),
+            "created_at": row["created_at"],
+        }
+
+    def record_idempotency(
+        self,
+        idem_key: str,
+        *,
+        workflow_id: str,
+        node_id: str,
+        execution_id: str,
+        action: str = "",
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        key = idem_key.strip()
+        if not key:
+            return
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO idempotency_ledger
+                    (idem_key, workflow_id, node_id, execution_id, action, result_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (key, workflow_id, node_id, execution_id, action, json.dumps(result or {}, default=str), _now()),
+            )
+
+    # --- E14: Per-Credential Sliding-Window Rate Limit Log ---
+    def record_rate_limit_hit(self, credential_id: str, ts: float) -> None:
+        with self._conn() as conn:
+            conn.execute("INSERT INTO rate_limit_log (credential_id, ts) VALUES (?, ?)", (credential_id, float(ts)))
+            conn.execute("DELETE FROM rate_limit_log WHERE ts < ?", (float(ts) - 86400.0,))
+
+    def count_rate_limit_hits(self, credential_id: str, since_ts: float) -> tuple[int, float | None]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, MIN(ts) AS oldest FROM rate_limit_log WHERE credential_id = ? AND ts >= ?",
+                (credential_id, float(since_ts)),
+            ).fetchone()
+        return int(row["cnt"]), (float(row["oldest"]) if row["oldest"] is not None else None)

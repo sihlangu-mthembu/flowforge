@@ -26,6 +26,7 @@ import httpx
 from flowforge.agent import execute_ai_agent_node
 from flowforge.binary import resolve_binary_ref, save_binary
 from flowforge.email_triggers import EMAIL_TRIGGER_SPECS, EMAIL_TRIGGER_TYPES, execute_email_trigger_node
+from flowforge.engine_v2 import PARALLEL_MAP_NODE_SPEC, execute_concurrent_batch_loop, execute_parallel_map_node
 from flowforge.expressions import resolve_value
 from flowforge.extract import verify_extraction
 from flowforge.guardrails import GUARDRAILS_NODE_SPEC, execute_guardrails_node
@@ -33,6 +34,7 @@ from flowforge.integrations import INTEGRATION_NODE_SPECS, INTEGRATION_TYPES, ex
 from flowforge.llm import call_llm_unified, call_llm_with_fallbacks
 from flowforge.plugins import load_plugins
 from flowforge.rag import RAG_NODE_SPECS, RAG_TYPES, execute_rag_node
+from flowforge.rate_limit import acquire_credential_slot
 from flowforge.tools import execute_allowlisted_tool, load_tools_allowlist
 from flowforge.transforms import TRANSFORM_NODE_SPECS, TRANSFORM_TYPES, execute_transform_node
 
@@ -463,12 +465,15 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "icon": "↻",
         "inputs": ["main"],
         "outputs": ["main", "error"],
-        "description": "Bounded pagination loop: fetch sequential HTTP pages (`{page}`) or batch items into chunks.",
+        "description": "Bounded pagination loop or concurrent batch loop region (E10) with batch size, concurrency, delay & optional sub-workflow body.",
         "fields": [
             {"name": "mode", "label": "Mode", "kind": "select", "options": ["http_pages", "chunk_batches"], "default": "chunk_batches"},
             {"name": "url_template", "label": "URL template with {page} (http_pages mode)", "kind": "text", "default": "https://jsonplaceholder.typicode.com/posts?_page={page}&_limit=3"},
-            {"name": "max_pages", "label": "Max pages / chunks (1-20)", "kind": "number", "default": 3},
-            {"name": "batch_size", "label": "Items per chunk (chunk_batches mode)", "kind": "number", "default": 2},
+            {"name": "max_pages", "label": "Max pages / batches (1-1000)", "kind": "number", "default": 50},
+            {"name": "batch_size", "label": "Items per batch (chunk_batches mode)", "kind": "number", "default": 50},
+            {"name": "concurrency", "label": "Max batches in flight (1-32)", "kind": "number", "default": 4},
+            {"name": "delay_ms", "label": "Optional delay between batches (ms)", "kind": "number", "default": 0},
+            {"name": "sub_workflow_id", "label": "Optional loop-body sub-workflow ID", "kind": "text", "default": ""},
         ],
     },
     {
@@ -510,11 +515,17 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "icon": "✋",
         "inputs": ["main"],
         "outputs": ["approved", "rejected"],
-        "description": "Four-eyes sign-off: pauses with a one-time Approve/Reject link & comment, surviving restarts.",
+        "description": "Four-eyes sign-off with edit-before-approve, SLA timers, and durable escalation (survives restarts).",
         "fields": [
             {"name": "title", "label": "Approval Title", "kind": "text", "default": "Approval Required: {{ $json.invoice_id }}"},
             {"name": "summary", "label": "Details shown to approver", "kind": "textarea", "default": "Vendor: {{ $json.vendor }} | Amount: {{ $json.amount }}"},
             {"name": "approver_hint", "label": "Expected approver / role (optional)", "kind": "text", "default": "Finance Manager"},
+            {"name": "required_approvers", "label": "Distinct approvers required (set 2 for four-eyes)", "kind": "number", "default": 1},
+            {"name": "started_by", "label": "Initiator / requester expression (cannot self-approve when four-eyes)", "kind": "text", "default": "{{ $json.started_by }}"},
+            {"name": "editable_fields", "label": "Comma-separated fields editable before approve (optional)", "kind": "text", "default": ""},
+            {"name": "sla_minutes", "label": "SLA deadline in minutes (0 = none)", "kind": "number", "default": 0},
+            {"name": "escalation_minutes", "label": "Escalation timeout in minutes (0 = none)", "kind": "number", "default": 0},
+            {"name": "escalation_action", "label": "Action on escalation timeout", "kind": "select", "options": ["none", "auto_reject", "notify_escalate"], "default": "none"},
         ],
     },
     # --- Data Transformation ---
@@ -623,7 +634,13 @@ BUILTIN_NODES: list[dict[str, Any]] = [
 
 _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
 NODE_CATALOG: list[dict[str, Any]] = (
-    BUILTIN_NODES + EMAIL_TRIGGER_SPECS + [GUARDRAILS_NODE_SPEC] + RAG_NODE_SPECS + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+    BUILTIN_NODES
+    + EMAIL_TRIGGER_SPECS
+    + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
+    + RAG_NODE_SPECS
+    + INTEGRATION_NODE_SPECS
+    + TRANSFORM_NODE_SPECS
+    + _PLUGIN_SPECS
 )
 NODE_BY_TYPE: dict[str, dict[str, Any]] = {n["type"]: n for n in NODE_CATALOG}
 
@@ -632,7 +649,13 @@ def reload_plugins() -> list[dict[str, Any]]:
     global _PLUGIN_SPECS, _PLUGIN_HANDLERS, NODE_CATALOG, NODE_BY_TYPE
     _PLUGIN_SPECS, _PLUGIN_HANDLERS = load_plugins()
     NODE_CATALOG = (
-        BUILTIN_NODES + EMAIL_TRIGGER_SPECS + [GUARDRAILS_NODE_SPEC] + RAG_NODE_SPECS + INTEGRATION_NODE_SPECS + TRANSFORM_NODE_SPECS + _PLUGIN_SPECS
+        BUILTIN_NODES
+        + EMAIL_TRIGGER_SPECS
+        + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
+        + RAG_NODE_SPECS
+        + INTEGRATION_NODE_SPECS
+        + TRANSFORM_NODE_SPECS
+        + _PLUGIN_SPECS
     )
     NODE_BY_TYPE = {n["type"]: n for n in NODE_CATALOG}
     return NODE_CATALOG
@@ -682,6 +705,11 @@ async def _apply_credential_headers(cred_ref: str, headers: dict[str, Any], stor
     out = dict(headers)
     kind = cred["kind"]
     data = cred["data"]
+    # E14: Per-credential rate limit (queues instead of failing)
+    rps = float(data.get("rate_limit_rps") or 0)
+    rpd = int(data.get("rate_limit_rpd") or 0)
+    if rps > 0 or rpd > 0:
+        await acquire_credential_slot(store, cred["id"], rps=rps, rpd=rpd)
     if kind == "bearer":
         out["Authorization"] = f"Bearer {data.get('token', '')}"
     elif kind == "basic":
@@ -740,7 +768,129 @@ async def _call_llm(provider: str, model: str, api_key: str, base_url: str, syst
         return resp.json()["choices"][0]["message"]["content"].strip()
 
 
+def _is_side_effect_node(ntype: str, cfg: dict[str, Any]) -> bool:
+    if ntype in ("notify_webhook", "smtp_send"):
+        return True
+    if ntype == "http_request" and str(cfg.get("method", "GET")).upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        return True
+    if ntype == "file_io" and str(cfg.get("operation", "write_json")) in ("write_json", "append_line", "write_binary"):
+        return True
+    if ntype in ("sql_query", "db_query"):
+        q = str(cfg.get("query") or "").strip().upper()
+        return bool(q and not q.startswith(("SELECT", "PRAGMA", "WITH")))
+    if ntype == "ms_graph" and str(cfg.get("operation") or "") in ("outlook_send_mail", "teams_post_message", "onedrive_upload_file", "excel_append_row"):
+        return True
+    if ntype == "google_workspace" and str(cfg.get("operation") or "") in ("gmail_send_message", "sheets_append_row"):
+        return True
+    if ntype == "sftp_transfer" and str(cfg.get("operation") or "").lower() == "upload":
+        return True
+    if ntype == "run_tool":
+        tspec = load_tools_allowlist().get(str(cfg.get("tool_name") or "").strip())
+        return bool(tspec and tspec.get("side_effects"))
+    return False
+
+
 async def execute_node(
+    node: dict[str, Any],
+    items: list[dict[str, Any]],
+    node_outputs: dict[str, list[dict[str, Any]]],
+    secrets: dict[str, str],
+    trigger_payload: dict[str, Any] | None = None,
+    store: Any = None,
+    depth: int = 0,
+    workflow: dict[str, Any] | None = None,
+    execution_id: str = "",
+    webhook_response_cb: Any = None,
+    simulate: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    """Execute one node with E13 idempotency ledger protection on side-effect nodes."""
+    ntype = node["type"]
+    cfg = node.get("config") or {}
+    idem_tpl = str((node.get("settings") or {}).get("idempotency_key") or cfg.get("idempotency_key") or "").strip()
+
+    if idem_tpl and store is not None and _is_side_effect_node(ntype, cfg) and items:
+        def _res_key(it: dict[str, Any], idx: int) -> str:
+            return str(
+                resolve_value(
+                    idem_tpl,
+                    it,
+                    node_outputs,
+                    secrets,
+                    items=items,
+                    run_index=idx,
+                    workflow=workflow,
+                    execution_id=execution_id,
+                    field_name="idempotency_key",
+                )
+                or ""
+            ).strip()
+
+        if simulate:
+            sim_res = await _execute_node_inner(
+                node, items, node_outputs, secrets, trigger_payload=trigger_payload, store=store,
+                depth=depth, workflow=workflow, execution_id=execution_id, webhook_response_cb=webhook_response_cb, simulate=True,
+            )
+            for port, plist in sim_res.items():
+                for idx, rec in enumerate(plist):
+                    if isinstance(rec, dict):
+                        src_it = items[idx] if idx < len(items) else items[0]
+                        k = _res_key(src_it, idx)
+                        if k:
+                            prev = store.check_idempotency(k)
+                            rec["idempotency_key"] = k
+                            rec["idempotency_status"] = "already_sent" if prev else "would_send"
+            return sim_res
+
+        # Live execution: skip any item whose idempotency key was already sent!
+        skipped_out: list[dict[str, Any]] = []
+        fresh_items: list[tuple[int, str, dict[str, Any]]] = []
+        for idx, it in enumerate(items):
+            k = _res_key(it, idx)
+            prev = store.check_idempotency(k) if k else None
+            if prev is not None:
+                skipped_out.append(
+                    {
+                        **it,
+                        "skipped_duplicate": True,
+                        "idempotency_key": k,
+                        "idempotency_status": "already_sent",
+                        "original_execution_id": prev["execution_id"],
+                    }
+                )
+            else:
+                fresh_items.append((idx, k, it))
+
+        if not fresh_items:
+            return {"main": skipped_out}
+
+        fresh_res = await _execute_node_inner(
+            node, [t[2] for t in fresh_items], node_outputs, secrets, trigger_payload=trigger_payload, store=store,
+            depth=depth, workflow=workflow, execution_id=execution_id, webhook_response_cb=webhook_response_cb, simulate=False,
+        )
+        wf_id = (workflow or {}).get("id", "")
+        nid = str(node.get("id") or "")
+        for port, plist in fresh_res.items():
+            for fidx, rec in enumerate(plist):
+                k = fresh_items[fidx][1] if fidx < len(fresh_items) else fresh_items[0][1]
+                if k:
+                    store.record_idempotency(
+                        k, workflow_id=wf_id, node_id=nid, execution_id=execution_id or "adhoc",
+                        action=ntype, result=rec if isinstance(rec, dict) else {"value": rec},
+                    )
+                    if isinstance(rec, dict):
+                        rec["idempotency_key"] = k
+                        rec["idempotency_status"] = "sent"
+        if skipped_out:
+            fresh_res["main"] = skipped_out + list(fresh_res.get("main") or [])
+        return fresh_res
+
+    return await _execute_node_inner(
+        node, items, node_outputs, secrets, trigger_payload=trigger_payload, store=store,
+        depth=depth, workflow=workflow, execution_id=execution_id, webhook_response_cb=webhook_response_cb, simulate=simulate,
+    )
+
+
+async def _execute_node_inner(
     node: dict[str, Any],
     items: list[dict[str, Any]],
     node_outputs: dict[str, list[dict[str, Any]]],
@@ -1001,6 +1151,17 @@ async def execute_node(
         title = str(_res(cfg.get("title", "Approval Required"), first_item, 0, "title"))
         summary = str(_res(cfg.get("summary", ""), first_item, 0, "summary"))
         hint = str(_res(cfg.get("approver_hint", ""), first_item, 0, "approver_hint"))
+        req_approvers = max(1, min(int(cfg.get("required_approvers") or 1), 10))
+        started_by = str(_res(cfg.get("started_by", ""), first_item, 0, "started_by")).strip()
+        if not started_by and isinstance(first_item, dict):
+            started_by = str(first_item.get("started_by") or "").strip()
+        editable_fields = str(cfg.get("editable_fields") or "").strip()
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        sla_mins = float(cfg.get("sla_minutes") or 0)
+        esc_mins = float(cfg.get("escalation_minutes") or 0)
+        sla_due_at = (now_dt + datetime.timedelta(minutes=sla_mins)).isoformat(timespec="seconds") if sla_mins > 0 else None
+        escalate_at = (now_dt + datetime.timedelta(minutes=esc_mins)).isoformat(timespec="seconds") if esc_mins > 0 else None
+        escalate_action = str(cfg.get("escalation_action") or "none").strip()
         raise PauseExecution(
             {
                 "token": token,
@@ -1011,6 +1172,12 @@ async def execute_node(
                 "form_fields": "approver,comment",
                 "resume_at": None,
                 "items": items,
+                "required_approvers": req_approvers,
+                "started_by": started_by,
+                "editable_fields": editable_fields,
+                "sla_due_at": sla_due_at,
+                "escalate_at": escalate_at,
+                "escalate_action": escalate_action,
                 "approve_url": f"/approve/{execution_id}/{token}",
                 "resume_url": f"/resume/{execution_id}/{token}",
             }
@@ -1328,13 +1495,15 @@ async def execute_node(
             out.extend(flat or [{"sub_workflow": target_id, "status": "success"}])
         return {"main": out}
 
+    if ntype == "parallel_map":
+        return await execute_parallel_map_node(node, items, secrets, store=store, depth=depth, simulate=simulate)
+
     if ntype == "loop_paginate":
         mode = str(cfg.get("mode", "chunk_batches"))
-        max_pages = max(1, min(int(cfg.get("max_pages") or 3), 20))
+        max_pages = max(1, min(int(cfg.get("max_pages") or 50), 1000))
         if mode == "chunk_batches":
-            bsize = max(1, int(cfg.get("batch_size") or 2))
-            chunks = [items[i : i + bsize] for i in range(0, len(items), bsize)][:max_pages]
-            return {"main": [{"batch_index": idx, "count": len(ch), "batch": ch} for idx, ch in enumerate(chunks)]}
+            batch_node = {**node, "config": {**cfg, "max_batches": max_pages}}
+            return await execute_concurrent_batch_loop(batch_node, items, secrets, store=store, depth=depth, simulate=simulate)
         url_tpl = str(cfg.get("url_template") or "").strip()
         if not url_tpl:
             raise ValueError("Loop / Paginate (http_pages) requires url_template with {page}")

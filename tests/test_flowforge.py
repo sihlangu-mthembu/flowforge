@@ -248,12 +248,13 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
             seed_if_empty(server.store)
             try:
                 with local_test_client() as client:
-                    # 56 built-ins + 2 drop-in plugins = 58 nodes
+                    # 57 built-ins + 2 drop-in plugins = 59 nodes
                     r = client.get("/api/nodes")
                     self.assertEqual(r.status_code, 200)
                     nodes = r.json()["nodes"]
-                    self.assertEqual(len(nodes), 58)
+                    self.assertEqual(len(nodes), 59)
                     node_types = {n["type"] for n in nodes}
+                    self.assertIn("parallel_map", node_types)
                     self.assertIn("imap_trigger", node_types)
                     self.assertIn("ms_graph_mail_trigger", node_types)
                     self.assertIn("guardrails", node_types)
@@ -272,8 +273,8 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
                     self.assertIn("plugin_rss_feed", node_types)
 
                     # Health + Plugin hot-reload
-                    self.assertEqual(client.get("/api/health").json()["nodes"], 58)
-                    self.assertEqual(client.post("/api/plugins/reload", json={}).json()["count"], 58)
+                    self.assertEqual(client.get("/api/health").json()["nodes"], 59)
+                    self.assertEqual(client.post("/api/plugins/reload", json={}).json()["count"], 59)
 
                     # Typed Credentials CRUD + Header Injection (Bearer, Basic, API Key)
                     c1 = client.post("/api/credentials", json={"name": "Stripe", "kind": "bearer", "data": {"token": "tok_live_999"}})

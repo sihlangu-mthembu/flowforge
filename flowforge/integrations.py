@@ -220,6 +220,12 @@ async def _resolve_oauth_token(cred_ref: str, explicit_token: str, store: Any) -
         if not cred:
             raise ValueError(f"Credential not found: {cred_ref}")
         cdata = cred["data"]
+        rps = float(cdata.get("rate_limit_rps") or 0)
+        rpd = int(cdata.get("rate_limit_rpd") or 0)
+        if rps > 0 or rpd > 0:
+            from flowforge.rate_limit import acquire_credential_slot
+
+            await acquire_credential_slot(store, cred["id"], rps=rps, rpd=rpd)
         token = str(cdata.get("access_token") or cdata.get("token") or "").strip()
         if not token and cdata.get("refresh_token") and cdata.get("token_url"):
             async with httpx.AsyncClient(timeout=15.0) as client:

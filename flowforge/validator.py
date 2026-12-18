@@ -22,7 +22,7 @@ def is_draft_workflow(wf: dict[str, Any]) -> bool:
     return bool(wf.get("draft") is True or (wf.get("settings") or {}).get("draft") is True)
 
 
-def validate_workflow(wf: dict[str, Any], *, for_run: bool = False) -> list[dict[str, Any]]:
+def validate_workflow(wf: dict[str, Any], *, for_run: bool = False, store: Any = None) -> list[dict[str, Any]]:
     """Validate workflow structure, node types, config fields/types/enums, expressions, edges, and cycles."""
     errors: list[dict[str, Any]] = []
 
@@ -86,7 +86,7 @@ def validate_workflow(wf: dict[str, Any], *, for_run: bool = False) -> list[dict
         fields = spec.get("fields") or []
         fields_by_name = {f["name"]: f for f in fields if isinstance(f, dict) and f.get("name")}
         # Allow a few universally supported engine execution keys if placed in config for backwards compat
-        engine_compat_keys = {"retries", "retry_delay_s", "continue_on_fail", "always_output_data", "execute_once", "run_mode", "timeout_s"}
+        engine_compat_keys = {"retries", "retry_delay_s", "continue_on_fail", "always_output_data", "execute_once", "run_mode", "timeout_s", "idempotency_key"}
 
         # Unknown config keys
         for k in cfg.keys():
@@ -314,5 +314,49 @@ def validate_workflow(wf: dict[str, Any], *, for_run: bool = False) -> list[dict
                 "Remove the cyclic edge so the graph is a DAG (or use Loop / Paginate for iteration).",
             )
         )
+
+    # E12: Typed sub-workflow contract check when store is provided
+    if store is not None:
+        for nid, node in by_id.items():
+            if node.get("type") not in ("sub_workflow", "parallel_map"):
+                continue
+            cfg = node.get("config") or {}
+            target_id = str(cfg.get("workflow_id") or "").strip()
+            if not target_id:
+                continue
+            target_wf = store.get_workflow(target_id)
+            if not target_wf:
+                errors.append(
+                    _err(
+                        nid,
+                        "config.workflow_id",
+                        f"Referenced sub-workflow '{target_id}' does not exist.",
+                        "Create the target sub-workflow first or fix config.workflow_id.",
+                    )
+                )
+                continue
+            in_schema = (target_wf.get("settings") or {}).get("input_schema")
+            if isinstance(in_schema, dict) and in_schema.get("required"):
+                # Verify static trigger payload provides required fields if direct child of manual_trigger
+                parent_ids = [e.get("source") for e in edges if e.get("target") == nid]
+                if len(parent_ids) == 1 and parent_ids[0] in by_id and by_id[parent_ids[0]].get("type") == "manual_trigger":
+                    raw_pl = (by_id[parent_ids[0]].get("config") or {}).get("payload")
+                    if isinstance(raw_pl, str) and raw_pl.strip():
+                        try:
+                            parsed_pl = json.loads(raw_pl)
+                            sample = parsed_pl[0] if isinstance(parsed_pl, list) and parsed_pl else parsed_pl
+                            if isinstance(sample, dict):
+                                missing_req = [r for r in in_schema["required"] if r not in sample]
+                                if missing_req:
+                                    errors.append(
+                                        _err(
+                                            nid,
+                                            "config.workflow_id",
+                                            f"Typed sub-workflow '{target_id}' requires input fields {missing_req}, missing from upstream trigger payload.",
+                                            f"Provide {missing_req} upstream before calling '{target_id}'.",
+                                        )
+                                    )
+                        except ValueError:
+                            pass
 
     return errors

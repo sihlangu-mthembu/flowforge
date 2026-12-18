@@ -341,6 +341,12 @@ async def run_workflow(
                             form_fields=winfo.get("form_fields", ""),
                             items=winfo.get("items") or in_items,
                             resume_at=winfo.get("resume_at"),
+                            required_approvers=int(winfo.get("required_approvers") or 1),
+                            started_by=str(winfo.get("started_by") or ""),
+                            editable_fields=str(winfo.get("editable_fields") or ""),
+                            sla_due_at=winfo.get("sla_due_at"),
+                            escalate_at=winfo.get("escalate_at"),
+                            escalate_action=str(winfo.get("escalate_action") or "none"),
                         )
                     waits_created.append(winfo)
                     port_outputs[nid] = {}

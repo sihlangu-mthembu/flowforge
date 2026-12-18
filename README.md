@@ -23,9 +23,14 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
 - **Durable SQLite Job Queue & Stop Control (E3) + Respond to Webhook (E4):**
   - Background queue dispatches runs from SQLite `jobs` with per-workflow concurrency limits (`settings.max_concurrency`), run timeouts, startup `interrupted` recovery, and instant cancellation (`■ Stop` / `POST /api/executions/{id}/cancel`).
   - `Respond to Webhook` sets custom HTTP status codes, headers, and JSON/text bodies from anywhere in a workflow.
-- **Durable Wait / Resume & Human Approval (E5):**
-  - `Wait / Resume` pauses workflows durably in SQLite (surviving server restarts!) across 4 modes: `duration`, `until_date`, `callback` (`/resume/{execution_id}/{token}`), and `form` (hosted local HTML form).
-  - `Human Approval` creates a one-time Approve / Reject page (`/approve/{execution_id}/{token}`) with approver name and comment, routing items down the `approved` or `rejected` port on resume.
+- **Durable Wait / Resume, Four-Eyes Approvals & Review Queue (E5 + H):**
+  - `Wait / Resume` pauses workflows durably in SQLite (surviving server restarts!) across 4 modes: `duration`, `until_date`, `callback`, and `form`.
+  - `Human Approval` supports **Four-Eyes** (`required_approvers: N`, blocking self-approval by the run initiator and duplicate votes), **Edit-Before-Approve** (showing editable fields next to source quotes and recording accuracy corrections in SQLite at `GET /api/review-queue/corrections`), SLA timers, durable **Escalation timers** (`auto_reject` / `notify_escalate`), and a cross-workflow **Review Queue** dashboard (`GET /review-queue`, `GET /api/review-queue`).
+- **Engine v2 Depth (E10–E14):**
+  - **Concurrent Batch Loops (`loop_paginate`, E10)** & **Parallel Map (`parallel_map`, E11):** bounded-concurrency ordered batches (tested on 1,000 items in batches of 50 at concurrency 4) and per-item sub-workflow mapping with per-item retries, timeouts, and partial-failure isolation.
+  - **Typed Sub-Workflows (E12):** declare `settings.input_schema` / `output_schema` checked on save (`422`) and fed directly into MCP `inputSchema`.
+  - **Idempotency Ledger (E13):** optional `idempotency_key` on any side-effect node guarantees exactly-once delivery across retries/replays (`already_sent` skip + Simulate Mode `would_send` / `already_sent`).
+  - **Concurrency Keys & Per-Credential Rate Limits (E14):** serialize runs per `settings.concurrency_key` (e.g. `{{ $json.fund }}`) and enforce shared `rate_limit_rps` / `rate_limit_rpd` per credential (queuing rather than failing).
 - **Retry from Failed Node & Error Workflow (E6):**
   - `↻ Retry from here` (`POST /api/executions/{id}/retry-from/{node_id}` or `/retry`) reuses saved upstream node outputs and re-executes only from the failed node onward against the current workflow version.
   - Workflows can configure an **Error Workflow** (`⚙` Workflow Settings -> `error_workflow_id`) that automatically fires on failure with the failed node, error, and execution ID.
@@ -73,10 +78,10 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   - `POST /api/workflows/import-n8n`: maps **65+ common n8n node types**, converts common `$('Node').item.json` / `$json['k']` expressions, and returns a structured `import_report`.
   - **Workflow Evals (`cli.py eval <id> --min-score 1.0` / `POST /api/workflows/{id}/eval`):** save trigger payloads + field assertions (`equals`, `approx`, `contains`, `exists`) per workflow and gate changes in CI with versioned score history.
   - **✨ Describe-It Draft Generator (`POST /api/workflows/draft` + `✨ Draft` button):** generates an auto-laid-out, schema-validated unsaved draft graph from plain English.
-- **58 Nodes (56 Built-ins + 2 Drop-in Plugins):**
-  - *Triggers (6):* Manual Trigger, Live HTTP Webhook, Schedule Trigger, Folder Watcher, **IMAP Email Trigger**, **Microsoft Graph Mail Trigger (Delta)**
-  - *Actions (20):* HTTP Request, AI / LLM, **AI Agent (Tools + Memory)**, Structured Extract (Checked), **RAG Document Chunker**, **RAG Vector Store Index**, **RAG Hybrid Retriever**, **RAG Answer (Cited + Checked)**, Respond to Webhook, Notify, Send Email (SMTP), **Microsoft Graph (M365)**, **Google Workspace (Gmail/Drive/Sheets)**, **SFTP / FTP File Transfer**, Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), **MCP Client**
-  - *Logic (10):* If Branch, Switch, Execute Sub-Workflow, Loop / Paginate, Delay, Wait / Resume, Human Approval, **Guardrails (PII / Policy)**, No Operation, Stop and Error
+- **59 Nodes (57 Built-ins + 2 Drop-in Plugins):**
+  - *Triggers (6):* Manual Trigger, Live HTTP Webhook, Schedule Trigger, Folder Watcher, IMAP Email Trigger, Microsoft Graph Mail Trigger (Delta)
+  - *Actions (20):* HTTP Request, AI / LLM, AI Agent (Tools + Memory), Structured Extract (Checked), RAG Document Chunker, RAG Vector Store Index, RAG Hybrid Retriever, RAG Answer (Cited + Checked), Respond to Webhook, Notify, Send Email (SMTP), Microsoft Graph (M365), Google Workspace (Gmail/Drive/Sheets), SFTP / FTP File Transfer, Database Query (Read-Only Guard), SQLite Query, Python Code (subprocess), Read / Write File, Run Tool (Allowlist), MCP Client
+  - *Logic (11):* If Branch, Switch, Execute Sub-Workflow, **Parallel Map (Sub-Workflow)**, Loop / Paginate (Concurrent Batches), Delay, Wait / Resume, Human Approval (Four-Eyes), Guardrails (PII / Policy), No Operation, Stop and Error
   - *Data (20):* Set Fields, Filter Items, Split Out, Merge, Extract from File, Convert to File, Compress / Zip, Aggregate, Summarize, Sort, Limit, Remove Duplicates, Rename Keys, Compare Datasets, Date & Time, Crypto / Hash, HTML Extract, XML ↔ JSON, Markdown ↔ HTML, Edit Image (Pillow)
   - *Plugins (2 + unlimited custom):* RSS / Atom Feed Reader, CSV Parse / Build
 - **13 Seeded Starter Workflows** (including *POPIA Guardrails (A6)* and *Local Hybrid RAG: Policy Q&A + Citation Gate (A5)*).

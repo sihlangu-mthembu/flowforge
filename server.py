@@ -118,18 +118,39 @@ async def _resume_consumed_wait(wait_rec: dict[str, Any], resume_data: dict[str,
             decision = "rejected" if decision in ("reject", "deny", "denied", "no", "false") else "approved"
         approver = str(resume_data.get("approver") or "Local Approver").strip()
         comment = str(resume_data.get("comment") or "").strip()
-        enriched = [
-            {
-                **it,
-                "approval_decision": decision,
-                "approval_comment": comment,
-                "approver": approver,
-                "approved_at": now_iso,
-            }
-            for it in waiting_items
-        ]
+        channel = str(resume_data.get("channel") or "web").strip()
+        applied_edits = resume_data.get("_applied_edits") if isinstance(resume_data.get("_applied_edits"), dict) else {}
+        all_votes = resume_data.get("_all_votes") if isinstance(resume_data.get("_all_votes"), list) else []
+        approvers_list = [v["approver"] for v in all_votes] or [approver]
+        enriched = []
+        for it in waiting_items:
+            updated_it = dict(it) if isinstance(it, dict) else {"value": it}
+            if applied_edits:
+                if isinstance(updated_it.get("fields"), dict):
+                    updated_it["fields"] = {**updated_it["fields"], **applied_edits}
+                updated_it = {**updated_it, **applied_edits}
+            updated_it.update(
+                {
+                    "approval_decision": decision,
+                    "approval_comment": comment,
+                    "approver": approver,
+                    "approvers": approvers_list,
+                    "approval_channel": channel,
+                    "approval_edits": applied_edits,
+                    "approved_at": now_iso,
+                }
+            )
+            enriched.append(updated_it)
         resume_outputs = {decision: enriched}
-        resume_meta = {"decision": decision, "approver": approver, "comment": comment, "approved_at": now_iso}
+        resume_meta = {
+            "decision": decision,
+            "approver": approver,
+            "approvers": approvers_list,
+            "comment": comment,
+            "channel": channel,
+            "edits": applied_edits,
+            "approved_at": now_iso,
+        }
     else:
         enriched = [{**it, **(resume_data if isinstance(resume_data, dict) else {}), "resumed_at": now_iso} for it in waiting_items]
         resume_outputs = {"main": enriched}
@@ -164,6 +185,24 @@ async def _scheduler_loop() -> None:
                 consumed = store.consume_wait(w["token"], w["execution_id"])
                 if consumed:
                     asyncio.create_task(_resume_consumed_wait(consumed, {"resumed_by": "timer"}))
+
+            # H: Durable escalation timers surviving restarts
+            for ew in store.list_due_escalations():
+                store.mark_wait_escalated(ew["token"])
+                if ew.get("escalate_action") == "auto_reject":
+                    consumed = store.consume_wait(ew["token"], ew["execution_id"])
+                    if consumed:
+                        asyncio.create_task(
+                            _resume_consumed_wait(
+                                consumed,
+                                {
+                                    "decision": "rejected",
+                                    "approver": "Escalation Timer",
+                                    "comment": "Auto-rejected after escalation timeout",
+                                    "channel": "escalation",
+                                },
+                            )
+                        )
 
             # Cron / interval triggers every ~5 seconds
             if tick % 5 == 0:
@@ -438,14 +477,14 @@ async def validate_workflow_endpoint(request: Request):
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}")
     if not isinstance(raw, dict):
         raise HTTPException(status_code=422, detail="Workflow payload must be a JSON object")
-    errs = validate_workflow(raw, for_run=False)
+    errs = validate_workflow(raw, for_run=False, store=store)
     return {"valid": len(errs) == 0, "errors": errs}
 
 
 @app.post("/api/workflows")
 def create_workflow(payload: WorkflowPayload):
     data = payload.model_dump()
-    errs = validate_workflow(data, for_run=False)
+    errs = validate_workflow(data, for_run=False, store=store)
     if errs and not is_draft_workflow(data):
         return JSONResponse({"detail": "Workflow validation failed", "errors": errs}, status_code=422)
     saved = store.save_workflow(data)
@@ -461,7 +500,7 @@ def create_workflow(payload: WorkflowPayload):
 def update_workflow(wf_id: str, payload: WorkflowPayload):
     data = payload.model_dump()
     data["id"] = wf_id
-    errs = validate_workflow(data, for_run=False)
+    errs = validate_workflow(data, for_run=False, store=store)
     if errs and not is_draft_workflow(data):
         return JSONResponse({"detail": "Workflow validation failed", "errors": errs}, status_code=422)
     saved = store.save_workflow(data)
@@ -871,14 +910,103 @@ def list_pending_waits(status: str = "pending"):
     return {"waits": store.list_waits(status=status if status != "all" else None)}
 
 
+@app.get("/api/review-queue")
+def list_review_queue_endpoint(workflow_id: str | None = None, status: str = "pending", overdue_only: int = 0):
+    """H: Cross-workflow Review Queue with SLA timers, four-eyes vote counts, and filters."""
+    waits = store.list_waits(status=status if status != "all" else None)
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    out = []
+    for w in waits:
+        if workflow_id and w["workflow_id"] != workflow_id:
+            continue
+        votes = store.list_approval_votes(w["token"])
+        approved_cnt = sum(1 for v in votes if v["decision"] == "approved")
+        overdue = bool(w.get("sla_due_at") and w["status"] == "pending" and w["sla_due_at"] <= now_iso)
+        if overdue_only and not overdue:
+            continue
+        out.append(
+            {
+                **w,
+                "votes": votes,
+                "approvals_received": approved_cnt,
+                "overdue": overdue,
+                "approve_url": f"/approve/{w['execution_id']}/{w['token']}",
+            }
+        )
+    return {"items": out, "count": len(out)}
+
+
+@app.get("/api/review-queue/corrections")
+def list_extraction_corrections_endpoint(workflow_id: str | None = None, limit: int = 100):
+    """H: Stored field corrections from Edit-Before-Approve for extraction accuracy measurement."""
+    return {"corrections": store.list_extraction_corrections(workflow_id=workflow_id or None, limit=limit)}
+
+
+@app.get("/review-queue", response_class=HTMLResponse)
+def review_queue_page(workflow_id: str | None = None):
+    """H: Filterable cross-workflow Human Review Queue dashboard."""
+    q = list_review_queue_endpoint(workflow_id=workflow_id, status="pending")
+    rows_html = []
+    for item in q["items"]:
+        sla = item.get("sla_due_at") or "—"
+        badge = "<span style='color:#f87171;font-weight:700;'>OVERDUE</span>" if item["overdue"] else "<span style='color:#4ade80;'>On Track</span>"
+        rows_html.append(
+            f"<tr><td><strong>{html.escape(item.get('title') or 'Review')}</strong><br>"
+            f"<small style='color:#94a3b8;'>{html.escape(item.get('summary') or '')}</small></td>"
+            f"<td><code>{html.escape(item['workflow_id'])}</code></td>"
+            f"<td>{item['approvals_received']} / {item['required_approvers']}</td>"
+            f"<td>{html.escape(sla)} · {badge}</td>"
+            f"<td><a href='{html.escape(item['approve_url'])}' style='color:#fbbf24;font-weight:700;'>Review &amp; Decide →</a></td></tr>"
+        )
+    body_rows = "".join(rows_html) or "<tr><td colspan='5' style='color:#94a3b8;text-align:center;padding:24px;'>No pending approvals in queue.</td></tr>"
+    return HTMLResponse(
+        f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/>
+<title>FlowForge — Review Queue</title>
+<style>
+  body{{margin:0;background:#090d16;color:#f1f5f9;font-family:Inter,system-ui,sans-serif;padding:28px;max-width:1040px;margin:auto;}}
+  h1{{margin:0 0 6px;color:#fbbf24;}} table{{width:100%;border-collapse:collapse;margin-top:16px;background:#0e1525;border-radius:10px;overflow:hidden;}}
+  th,td{{text-align:left;padding:10px 12px;border-bottom:1px solid rgba(148,163,184,.14);font-size:13px;}}
+  th{{color:#94a3b8;font-size:11px;text-transform:uppercase;letter-spacing:.06em;}} a{{color:#fbbf24;}}
+</style></head><body>
+<h1>Human Review Queue ({q['count']} pending)</h1>
+<p><a href="/">← Back to FlowForge Studio</a> · <a href="/api/review-queue/corrections">Extraction Corrections JSON</a></p>
+<table><thead><tr><th>Item</th><th>Workflow</th><th>Votes</th><th>SLA</th><th>Action</th></tr></thead>
+<tbody>{body_rows}</tbody></table></body></html>"""
+    )
+
+
 def _render_wait_html(wait_rec: dict[str, Any]) -> str:
     is_approval = wait_rec["node_type"] == "human_approval"
     title = html.escape(wait_rec.get("title") or ("Approval Required" if is_approval else "Resume Workflow"))
     summary = html.escape(wait_rec.get("summary") or "")
-    items_pretty = html.escape(json.dumps(wait_rec.get("items") or [], indent=2))
+    items = wait_rec.get("items") or []
+    items_pretty = html.escape(json.dumps(items, indent=2))
     action = f"/resume/{wait_rec['execution_id']}/{wait_rec['token']}"
+    votes = store.list_approval_votes(wait_rec["token"])
+    req_n = int(wait_rec.get("required_approvers") or 1)
+    vote_banner = ""
+    if is_approval and (req_n > 1 or votes):
+        vote_banner = f"<p style='color:#fbbf24;font-size:12px;'>Four-Eyes Status: {sum(1 for v in votes if v['decision']=='approved')} / {req_n} distinct approvals received.</p>"
+
+    edit_html = ""
     if is_approval:
-        fields_html = """
+        first_it = items[0] if items and isinstance(items[0], dict) else {}
+        efields = [f.strip() for f in (wait_rec.get("editable_fields") or "").split(",") if f.strip()]
+        if not efields and isinstance(first_it.get("fields"), dict):
+            efields = list(first_it["fields"].keys())
+        quotes = first_it.get("quotes") if isinstance(first_it.get("quotes"), dict) else {}
+        if efields:
+            e_inputs = []
+            for ef in efields:
+                cur_val = (first_it.get("fields") or {}).get(ef) if isinstance(first_it.get("fields"), dict) else first_it.get(ef, "")
+                q_note = f"<div style='font-size:11px;color:#94a3b8;margin-bottom:4px;'>Source quote: <em>\"{html.escape(str(quotes[ef]))}\"</em></div>" if ef in quotes else ""
+                e_inputs.append(
+                    f"<label>Edit <code>{html.escape(ef)}</code></label>{q_note}"
+                    f"<input name='edit__{html.escape(ef)}' type='text' value='{html.escape('' if cur_val is None else str(cur_val))}' />"
+                )
+            edit_html = "<div style='border:1px solid rgba(245,158,11,.28);border-radius:9px;padding:10px;margin-bottom:12px;'>" + "".join(e_inputs) + "</div>"
+        fields_html = f"""
+          {edit_html}
           <label>Your Name</label>
           <input name="approver" type="text" placeholder="e.g. Finance Reviewer" required />
           <label>Comment / Rationale</label>
@@ -899,7 +1027,7 @@ def _render_wait_html(wait_rec: dict[str, Any]) -> str:
 <title>FlowForge — {title}</title>
 <style>
   body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#090d16;color:#f1f5f9;font-family:Inter,system-ui,sans-serif;padding:20px;}}
-  .card{{width:540px;max-width:100%;background:#0e1525;border:1px solid rgba(245,158,11,.45);border-radius:14px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.6);}}
+  .card{{width:560px;max-width:100%;background:#0e1525;border:1px solid rgba(245,158,11,.45);border-radius:14px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.6);}}
   .pill{{display:inline-block;padding:3px 9px;border-radius:99px;font-size:11px;font-weight:700;background:rgba(245,158,11,.16);color:#fbbf24;text-transform:uppercase;letter-spacing:.08em;margin-bottom:10px;}}
   h1{{margin:0 0 8px;font-size:20px;}} p{{color:#94a3b8;margin:0 0 14px;line-height:1.5;}}
   pre{{background:#070b13;border:1px solid rgba(148,163,184,.18);border-radius:9px;padding:10px;font-size:11.5px;color:#cbd5e1;overflow:auto;max-height:180px;margin:0 0 16px;}}
@@ -913,7 +1041,7 @@ def _render_wait_html(wait_rec: dict[str, Any]) -> str:
 </style></head><body><div class="card">
   <div class="pill">FlowForge · {"Human Approval" if is_approval else "Wait / Form Resume"}</div>
   <h1>{title}</h1>
-  <p>{summary}</p>
+  <p>{summary}</p>{vote_banner}
   <pre>{items_pretty}</pre>
   <form method="POST" action="{action}">{fields_html}</form>
 </div></body></html>"""
@@ -938,9 +1066,9 @@ def get_wait_page(ex_id: str, token: str):
 @app.post("/approve/{ex_id}/{token}")
 @app.post("/resume/{ex_id}/{token}")
 async def post_resume_wait(ex_id: str, token: str, request: Request):
-    """E5: Consume one-time resume/approval token and finish the paused execution."""
-    consumed = store.consume_wait(token, ex_id)
-    if not consumed:
+    """E5 + H: Four-eyes voting, edit-before-approve accuracy tracking, and one-time resume."""
+    pending = store.get_wait(token)
+    if not pending or pending["execution_id"] != ex_id or pending["status"] != "pending":
         raise HTTPException(status_code=404, detail="Pending wait token not found or already consumed")
 
     ctype = (request.headers.get("content-type") or "").lower()
@@ -956,6 +1084,81 @@ async def post_resume_wait(ex_id: str, token: str, request: Request):
             data = parsed if isinstance(parsed, dict) else {"value": parsed}
         except ValueError:
             data = {"body": raw.decode("utf-8", errors="replace")}
+
+    if pending["node_type"] == "human_approval":
+        decision = str(data.get("decision") or "approved").strip().lower()
+        if decision not in ("approved", "rejected"):
+            decision = "rejected" if decision in ("reject", "deny", "denied", "no", "false") else "approved"
+        approver = str(data.get("approver") or "Local Approver").strip()
+        comment = str(data.get("comment") or "").strip()
+        channel = str(data.get("channel") or "web").strip()
+        req_n = max(1, int(pending.get("required_approvers") or 1))
+        started_by = (pending.get("started_by") or "").strip().lower()
+
+        if req_n > 1:
+            if not approver or approver == "Local Approver":
+                raise HTTPException(status_code=400, detail="Distinct named approver is required for four-eyes approval")
+            if started_by and approver.lower() == started_by:
+                raise HTTPException(status_code=403, detail="Four-eyes violation: initiator cannot approve their own request")
+            prior_votes = store.list_approval_votes(token)
+            if any(v["approver"].strip().lower() == approver.lower() for v in prior_votes):
+                raise HTTPException(status_code=409, detail="Duplicate vote: this approver has already voted")
+
+        # Extract Edit-Before-Approve edits (from JSON `edits` dict or HTML form `edit__<field>`)
+        edits: dict[str, Any] = dict(data.get("edits")) if isinstance(data.get("edits"), dict) else {}
+        for k, v in list(data.items()):
+            if k.startswith("edit__"):
+                edits[k[6:]] = v
+
+        first_it = (pending.get("items") or [{}])[0]
+        if edits and isinstance(first_it, dict):
+            base_fields = first_it.get("fields") if isinstance(first_it.get("fields"), dict) else first_it
+            for fname, new_val in edits.items():
+                orig_val = base_fields.get(fname)
+                if str(orig_val) != str(new_val):
+                    store.record_extraction_correction(
+                        execution_id=ex_id,
+                        workflow_id=pending["workflow_id"],
+                        field_name=fname,
+                        original_value=orig_val,
+                        corrected_value=new_val,
+                        approver=approver,
+                    )
+
+        store.record_approval_vote(
+            token=token,
+            execution_id=ex_id,
+            approver=approver,
+            decision=decision,
+            comment=comment,
+            edits=edits,
+            channel=channel,
+        )
+        all_votes = store.list_approval_votes(token)
+        approved_votes = [v for v in all_votes if v["decision"] == "approved"]
+
+        if decision == "approved" and len(approved_votes) < req_n:
+            return JSONResponse(
+                {
+                    "status": "pending_more_approvals",
+                    "execution_id": ex_id,
+                    "approvals_received": len(approved_votes),
+                    "required_approvers": req_n,
+                    "votes": all_votes,
+                },
+                status_code=202,
+            )
+
+        merged_edits: dict[str, Any] = {}
+        for v in all_votes:
+            if isinstance(v.get("edits"), dict):
+                merged_edits.update(v["edits"])
+        data["_applied_edits"] = merged_edits
+        data["_all_votes"] = all_votes
+
+    consumed = store.consume_wait(token, ex_id)
+    if not consumed:
+        raise HTTPException(status_code=404, detail="Pending wait token not found or already consumed")
 
     saved = await _resume_consumed_wait(consumed, data)
     if is_html_form:
@@ -1258,7 +1461,10 @@ def _infer_json_type(val: Any) -> str:
 
 
 def _build_mcp_input_schema(wf: dict[str, Any]) -> dict[str, Any]:
-    """Derive an MCP tool JSON Schema from the workflow's trigger node configuration."""
+    """Derive an MCP tool JSON Schema from E12 workflow settings.input_schema or trigger node config."""
+    wf_in = (wf.get("settings") or {}).get("input_schema")
+    if isinstance(wf_in, dict) and wf_in.get("type") == "object":
+        return wf_in
     trig = next((n for n in (wf.get("nodes") or []) if n.get("type") in TRIGGER_TYPES), None)
     if not trig:
         return {"type": "object", "properties": {}}

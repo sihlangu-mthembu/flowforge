@@ -220,10 +220,11 @@ _DOLLAR_VARS = {
     "$runIndex": "_ff_runIndex",
     "$secret": "_ff_secret",
     "$env": "_ff_env",
+    "$vars": "_ff_vars",
     "$date": "_ff_date",
     "$jmespath": "_ff_jmespath",
 }
-_DOLLAR_RE = re.compile(r"\$(?:json|input|node|now|today|workflow|execution|runIndex|secret|env|date|jmespath)\b")
+_DOLLAR_RE = re.compile(r"\$(?:json|input|node|now|today|workflow|execution|runIndex|secret|env|vars|date|jmespath)\b")
 
 
 def _rewrite_dollar_vars(expr: str) -> str:
@@ -476,8 +477,21 @@ def eval_expr(
         raise ExpressionError(f"Expression too complex ({node_count} AST nodes)", raw_expr, field_name)
 
     all_items = items if items is not None else [item]
-    now_dt = datetime.now(timezone.utc)
+    rt_now = (workflow or {}).get("_runtime_now")
+    if isinstance(rt_now, datetime):
+        now_dt = rt_now if rt_now.tzinfo else rt_now.replace(tzinfo=timezone.utc)
+    elif isinstance(rt_now, str) and rt_now.strip():
+        iso = rt_now.strip()[:-1] + "+00:00" if rt_now.strip().endswith("Z") else rt_now.strip()
+        try:
+            parsed_now = datetime.fromisoformat(iso)
+            now_dt = parsed_now if parsed_now.tzinfo else parsed_now.replace(tzinfo=timezone.utc)
+        except ValueError:
+            now_dt = datetime.now(timezone.utc)
+    else:
+        now_dt = datetime.now(timezone.utc)
     wf_meta = {"id": (workflow or {}).get("id", ""), "name": (workflow or {}).get("name", "")}
+    rt_vars = (workflow or {}).get("_runtime_vars")
+    vars_dict = dict(rt_vars) if isinstance(rt_vars, dict) else {}
 
     names: dict[str, Any] = {
         "_ff_json": item if isinstance(item, dict) else {"value": item},
@@ -490,6 +504,7 @@ def eval_expr(
         "_ff_runIndex": run_index,
         "_ff_secret": _LookupDict(secrets or {}, fallback_env=True),
         "_ff_env": _LookupDict(dict(os.environ), fallback_env=False),
+        "_ff_vars": _LookupDict(vars_dict, fallback_env=False),
         "None": None,
         "null": None,
         "True": True,

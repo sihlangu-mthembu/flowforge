@@ -36,6 +36,7 @@ from flowforge.evals import run_workflow_evals
 from flowforge.evidence import build_evidence_pack_zip
 from flowforge.exporter import export_workflow_to_python
 from flowforge.expressions import ExpressionError, resolve_value
+from flowforge.governance import instantiate_template, run_workflow_backfill
 from flowforge.importer import import_n8n_workflow
 from flowforge.linter import lint_workflow
 from flowforge.mcp_authoring import MCP_AUTHORING_TOOL_NAMES, MCP_AUTHORING_TOOL_SPECS, handle_mcp_authoring_tool
@@ -631,11 +632,15 @@ async def run_workflow_endpoint(wf_id: str, request: Request):
         return JSONResponse({"detail": "Workflow cannot be run: validation failed", "errors": val_errs}, status_code=422)
     trigger_payload = None
     simulate = False
+    env_override: str | None = None
+    now_override: str | None = None
     try:
         body = await request.json()
         if isinstance(body, dict):
             trigger_payload = _resolve_run_with_payload(body)
             simulate = bool(body.get("simulate", False))
+            env_override = body.get("env")
+            now_override = body.get("now")
     except HTTPException:
         raise
     except Exception:
@@ -649,6 +654,8 @@ async def run_workflow_endpoint(wf_id: str, request: Request):
         store=store,
         run_timeout_s=float(run_timeout) if run_timeout else None,
         simulate=simulate,
+        env_override=env_override,
+        now_override=now_override,
     )
     saved = store.save_execution(rec)
     if saved["status"] == "error":
@@ -1948,6 +1955,168 @@ def operations_metrics_page():
         f"<tbody>{table_body}</tbody></table></div></body></html>"
     )
     return HTMLResponse(page)
+
+
+# --- E15: Workflow Backfills ---
+class BackfillIn(BaseModel):
+    start_date: str
+    end_date: str
+    step: str = "daily"
+    parallel: bool = False
+    max_concurrency: int = 4
+    payload: dict[str, Any] | None = None
+    simulate: bool = False
+    env: str | None = None
+
+
+@app.post("/api/workflows/{wf_id}/backfill")
+async def backfill_workflow_endpoint(wf_id: str, body: BackfillIn):
+    wf = store.get_workflow(wf_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    val_errs = validate_workflow(wf, for_run=True)
+    if val_errs:
+        return JSONResponse({"detail": "Workflow validation failed", "errors": val_errs}, status_code=422)
+    try:
+        return await run_workflow_backfill(
+            wf,
+            store,
+            body.start_date,
+            body.end_date,
+            step=body.step,
+            parallel=body.parallel,
+            max_concurrency=body.max_concurrency,
+            payload=body.payload,
+            simulate=body.simulate,
+            env=body.env,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- E16: Environments & Variables ($vars) ---
+class EnvVarIn(BaseModel):
+    env: str = "dev"
+    key: str
+    value: str
+
+
+@app.get("/api/vars")
+def list_env_vars(env: str | None = None):
+    return {"vars": store.list_vars(env)}
+
+
+@app.put("/api/vars")
+def upsert_env_var(body: EnvVarIn):
+    try:
+        return store.set_var(body.env, body.key, body.value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/vars/{env}/{key}")
+def remove_env_var(env: str, key: str):
+    if not store.delete_var(env, key):
+        raise HTTPException(status_code=404, detail="Variable not found")
+    return {"deleted": True, "env": env, "key": key}
+
+
+# --- E17: Parameterized Workflow Templates ---
+class TemplateCreateIn(BaseModel):
+    id: str | None = None
+    name: str
+    description: str = ""
+    parameters: list[dict[str, Any]] = []
+    workflow: dict[str, Any]
+
+
+class TemplateInstantiateIn(BaseModel):
+    values: dict[str, Any] = {}
+    name: str | None = None
+    save: bool = True
+
+
+@app.get("/api/templates")
+def list_templates_endpoint():
+    return {"templates": store.list_templates()}
+
+
+@app.post("/api/templates")
+def create_template_endpoint(body: TemplateCreateIn):
+    return store.save_template(
+        body.name,
+        body.workflow,
+        body.parameters,
+        description=body.description,
+        template_id=body.id,
+    )
+
+
+@app.delete("/api/templates/{tpl_id}")
+def delete_template_endpoint(tpl_id: str):
+    if not store.delete_template(tpl_id):
+        raise HTTPException(status_code=404, detail="Template not found")
+    return {"deleted": True, "id": tpl_id}
+
+
+@app.post("/api/templates/{tpl_id}/instantiate")
+def instantiate_template_endpoint(tpl_id: str, body: TemplateInstantiateIn):
+    tpl = store.get_template(tpl_id)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Template not found")
+    try:
+        wf = instantiate_template(tpl, body.values, new_name=body.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    errs = validate_workflow(wf, for_run=False, store=store)
+    if errs:
+        return JSONResponse({"detail": "Instantiated workflow failed validation", "errors": errs}, status_code=422)
+    if body.save:
+        wf = store.save_workflow(wf)
+    return {"workflow": wf, "saved": body.save}
+
+
+# --- Part 4 Model Governance: Prompt Registry (Gated by Workflow Evals) ---
+class PromptCreateIn(BaseModel):
+    name: str
+    system_prompt: str = ""
+    user_prompt: str
+    eval_workflow_id: str = ""
+    min_score: float = 1.0
+
+
+@app.get("/api/prompts")
+def list_prompts_endpoint(name: str | None = None):
+    return {"prompts": store.list_prompts(name)}
+
+
+@app.post("/api/prompts")
+async def publish_prompt_version_endpoint(body: PromptCreateIn):
+    eval_score: float | None = None
+    eval_report: dict[str, Any] | None = None
+    if body.eval_workflow_id.strip():
+        eval_report = await run_workflow_evals(store, body.eval_workflow_id.strip(), min_score=float(body.min_score))
+        eval_score = float(eval_report["score"])
+        if not eval_report["gate_passed"]:
+            return JSONResponse(
+                {
+                    "detail": f"Prompt publication blocked: eval score {eval_score} < min_score {body.min_score}",
+                    "eval_report": eval_report,
+                },
+                status_code=422,
+            )
+    try:
+        saved = store.save_prompt_version(
+            body.name,
+            body.system_prompt,
+            body.user_prompt,
+            eval_workflow_id=body.eval_workflow_id.strip(),
+            eval_score=eval_score,
+            status="active",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"prompt": saved, "eval_report": eval_report}
 
 
 if __name__ == "__main__":

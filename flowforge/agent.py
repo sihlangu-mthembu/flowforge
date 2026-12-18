@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import httpx
 
 from flowforge.expressions import resolve_value
+from flowforge.governance import build_agent_action_plan, verify_approved_plan
 from flowforge.llm import call_llm_with_tools
 
 _SIDE_EFFECT_PREFIXES = ("send_", "post_", "write_", "pay_", "delete_", "transfer_", "publish_", "create_", "update_")
@@ -214,18 +215,25 @@ async def execute_ai_agent_node(
                     observations.append(f"[{tname}] {obs}")
                     continue
 
-                # Side-effect gating!
+                # Side-effect gating + Part 4 Explain-and-Check Plan Review!
                 if _is_side_effect_tool(tname, tmeta):
                     if simulate:
                         obs = json.dumps({"simulated": True, "would_call_tool": tname, "arguments": targs})
                         tool_log.append({"step": step + 1, "tool": tname, "arguments": targs, "simulated": True, "observation": obs})
                         observations.append(f"[{tname}] {obs}")
                         continue
-                    if require_approval:
+                    approved_plan = item.get("approved_agent_plan") if isinstance(item, dict) else None
+                    if approved_plan is not None:
+                        # Enforce exact match with the human-approved plan — block any drift!
+                        verify_approved_plan(approved_plan, tname, targs)
+                    elif require_approval:
+                        rationale = str(r_llm.get("text") or f"Agent proposes calling side-effect tool '{tname}'.").strip()
+                        action_plan = build_agent_action_plan(tname, targs, rationale)
                         pending_payload = {
                             **item,
                             "agent_pending_tool": tname,
                             "agent_pending_arguments": targs,
+                            "agent_plan": action_plan,
                             "agent_tool_log": tool_log,
                             "session_id": session_id,
                             "llm_usage": tot_usage,
@@ -240,8 +248,8 @@ async def execute_ai_agent_node(
                                 "token": token,
                                 "node_type": "human_approval",
                                 "mode": "approval",
-                                "title": f"Approve Agent Side-Effect Tool: {tname}",
-                                "summary": f"Tool '{tname}' with args {json.dumps(targs)[:300]}",
+                                "title": f"Approve Agent Action Plan: {tname}",
+                                "summary": f"Plan hash {action_plan['plan_hash'][:12]} | Tool '{tname}' | Args: {json.dumps(targs)[:260]} | Why: {rationale[:180]}",
                                 "form_fields": "approver,comment",
                                 "resume_at": None,
                                 "items": [pending_payload],

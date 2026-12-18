@@ -25,6 +25,7 @@ import httpx
 
 from flowforge.agent import execute_ai_agent_node
 from flowforge.binary import resolve_binary_ref, save_binary
+from flowforge.doc_sql_nodes import DOC_SQL_NODE_SPECS, DOC_SQL_NODE_TYPES, execute_doc_sql_node
 from flowforge.email_triggers import EMAIL_TRIGGER_SPECS, EMAIL_TRIGGER_TYPES, execute_email_trigger_node
 from flowforge.engine_v2 import PARALLEL_MAP_NODE_SPEC, execute_concurrent_batch_loop, execute_parallel_map_node
 from flowforge.expressions import resolve_value
@@ -641,6 +642,7 @@ NODE_CATALOG: list[dict[str, Any]] = (
     BUILTIN_NODES
     + EMAIL_TRIGGER_SPECS
     + V2_NODE_SPECS
+    + DOC_SQL_NODE_SPECS
     + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
     + FINANCE_NODE_SPECS
     + RAG_NODE_SPECS
@@ -658,6 +660,7 @@ def reload_plugins() -> list[dict[str, Any]]:
         BUILTIN_NODES
         + EMAIL_TRIGGER_SPECS
         + V2_NODE_SPECS
+        + DOC_SQL_NODE_SPECS
         + [PARALLEL_MAP_NODE_SPEC, GUARDRAILS_NODE_SPEC]
         + FINANCE_NODE_SPECS
         + RAG_NODE_SPECS
@@ -1038,6 +1041,16 @@ async def _execute_node_inner(
             secrets,
             trigger_payload=trigger_payload,
             store=store,
+            workflow=workflow,
+            execution_id=execution_id,
+        )
+
+    if ntype in DOC_SQL_NODE_TYPES:
+        return execute_doc_sql_node(
+            node,
+            items,
+            node_outputs,
+            secrets,
             workflow=workflow,
             execution_id=execution_id,
         )

@@ -243,6 +243,36 @@ CREATE TABLE IF NOT EXISTS recon_breaks (
     status        TEXT NOT NULL DEFAULT 'open',
     PRIMARY KEY (scope, break_key)
 );
+
+CREATE TABLE IF NOT EXISTS env_vars (
+    env        TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (env, key)
+);
+
+CREATE TABLE IF NOT EXISTS templates (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    parameters_json TEXT NOT NULL DEFAULT '[]',
+    workflow_json   TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS prompt_registry (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    version          INTEGER NOT NULL,
+    system_prompt    TEXT NOT NULL DEFAULT '',
+    user_prompt      TEXT NOT NULL DEFAULT '',
+    eval_workflow_id TEXT NOT NULL DEFAULT '',
+    eval_score       REAL,
+    status           TEXT NOT NULL DEFAULT 'active',
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prompt_name_ver ON prompt_registry (name, version DESC);
 """
 
 
@@ -1500,3 +1530,159 @@ class Store:
                     (status,),
                 ).fetchall()
         return [{**dict(r), "details": json.loads(r["details_json"] or "{}")} for r in rows]
+
+    # --- E16: Environments & Variables ($vars) ---
+    def set_var(self, env: str, key: str, value: str) -> dict[str, Any]:
+        e = str(env or "dev").strip().lower()
+        k = str(key or "").strip()
+        if not k:
+            raise ValueError("Variable key cannot be empty")
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO env_vars (env, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                (e, k, str(value), now),
+            )
+        return {"env": e, "key": k, "value": str(value), "updated_at": now}
+
+    def delete_var(self, env: str, key: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM env_vars WHERE env = ? AND key = ?", (str(env).strip().lower(), str(key).strip()))
+            return cur.rowcount > 0
+
+    def list_vars(self, env: str | None = None) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if env:
+                rows = conn.execute(
+                    "SELECT env, key, value, updated_at FROM env_vars WHERE env = ? ORDER BY key ASC",
+                    (str(env).strip().lower(),),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT env, key, value, updated_at FROM env_vars ORDER BY env ASC, key ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_vars_map(self, env: str = "dev") -> dict[str, str]:
+        rows = self.list_vars(env)
+        return {r["key"]: r["value"] for r in rows}
+
+    # --- E17: Parameterized Workflow Templates ---
+    def save_template(
+        self,
+        name: str,
+        workflow: dict[str, Any],
+        parameters: list[dict[str, Any]],
+        *,
+        description: str = "",
+        template_id: str | None = None,
+    ) -> dict[str, Any]:
+        tid = template_id or f"tpl_{uuid.uuid4().hex[:8]}"
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO templates (id, name, description, parameters_json, workflow_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (tid, name, description, json.dumps(parameters or []), json.dumps(workflow), now),
+            )
+        return {
+            "id": tid,
+            "name": name,
+            "description": description,
+            "parameters": parameters or [],
+            "workflow": workflow,
+            "created_at": now,
+        }
+
+    def list_templates(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM templates ORDER BY created_at DESC").fetchall()
+        return [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "description": r["description"],
+                "parameters": json.loads(r["parameters_json"] or "[]"),
+                "workflow": json.loads(r["workflow_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def get_template(self, template_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            r = conn.execute("SELECT * FROM templates WHERE id = ?", (template_id,)).fetchone()
+        if not r:
+            return None
+        return {
+            "id": r["id"],
+            "name": r["name"],
+            "description": r["description"],
+            "parameters": json.loads(r["parameters_json"] or "[]"),
+            "workflow": json.loads(r["workflow_json"]),
+            "created_at": r["created_at"],
+        }
+
+    def delete_template(self, template_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM templates WHERE id = ?", (template_id,))
+            return cur.rowcount > 0
+
+    # --- Part 4 Model Governance: Prompt Registry ---
+    def save_prompt_version(
+        self,
+        name: str,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        eval_workflow_id: str = "",
+        eval_score: float | None = None,
+        status: str = "active",
+    ) -> dict[str, Any]:
+        pname = str(name or "").strip()
+        if not pname:
+            raise ValueError("Prompt name is required")
+        now = _now()
+        with self._conn() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(version), 0) AS mv FROM prompt_registry WHERE name = ?", (pname,)).fetchone()
+            ver = int(row["mv"]) + 1
+            pid = f"prm_{uuid.uuid4().hex[:8]}"
+            if status == "active":
+                conn.execute("UPDATE prompt_registry SET status = 'archived' WHERE name = ? AND status = 'active'", (pname,))
+            conn.execute(
+                """
+                INSERT INTO prompt_registry (id, name, version, system_prompt, user_prompt, eval_workflow_id, eval_score, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pid, pname, ver, system_prompt, user_prompt, eval_workflow_id, eval_score, status, now),
+            )
+        return {
+            "id": pid,
+            "name": pname,
+            "version": ver,
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "eval_workflow_id": eval_workflow_id,
+            "eval_score": eval_score,
+            "status": status,
+            "created_at": now,
+        }
+
+    def list_prompts(self, name: str | None = None) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if name:
+                rows = conn.execute(
+                    "SELECT * FROM prompt_registry WHERE name = ? ORDER BY version DESC",
+                    (name,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM prompt_registry ORDER BY name ASC, version DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_active_prompt(self, name: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            r = conn.execute(
+                "SELECT * FROM prompt_registry WHERE name = ? AND status = 'active' ORDER BY version DESC LIMIT 1",
+                (name,),
+            ).fetchone()
+        return dict(r) if r else None

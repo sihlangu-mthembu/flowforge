@@ -98,11 +98,20 @@ async def run_workflow(
     retry_from_node_id: str | None = None,
     prior_node_results: dict[str, dict[str, Any]] | None = None,
     simulate: bool = False,
+    now_override: datetime | str | None = None,
+    env_override: str | None = None,
 ) -> dict[str, Any]:
-    """Execute a DAG via per-node async futures, supporting E5 pause/resume and E6 retry-from-node."""
+    """Execute a DAG via per-node async futures, supporting E5 pause/resume, E6 retry, E15 backfill, E16 $vars & cost budgets."""
     ex_id = str(execution_id or f"ex_{uuid.uuid4().hex[:10]}")
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.perf_counter()
+
+    wf_settings = workflow.get("settings") or {}
+    active_env = str(env_override or wf_settings.get("env") or "dev").strip().lower()
+    runtime_vars = store.get_vars_map(active_env) if store is not None and hasattr(store, "get_vars_map") else {}
+    wf_ctx = {**workflow, "_runtime_vars": runtime_vars, "_runtime_now": now_override, "_runtime_env": active_env}
+    max_wf_cost_usd = float(wf_settings.get("max_cost_usd") or 0.0)
+    cumulative_ai_cost_usd = 0.0
 
     nodes: list[dict[str, Any]] = workflow.get("nodes") or []
     edges: list[dict[str, Any]] = workflow.get("edges") or []
@@ -212,7 +221,7 @@ async def run_workflow(
                 trigger_payload=trigger_payload if is_trigger else None,
                 store=store,
                 depth=depth,
-                workflow=workflow,
+                workflow=wf_ctx,
                 execution_id=ex_id,
                 webhook_response_cb=_on_wh_response,
                 simulate=simulate,
@@ -379,10 +388,47 @@ async def run_workflow(
                     return
 
                 if last_exc is None and outputs is not None:
+                    nonlocal cumulative_ai_cost_usd
                     flat = [it for port_items in outputs.values() for it in port_items]
                     if always_output_data and not flat:
                         outputs = {"main": [{}]}
                         flat = [{}]
+                    # Part 4 Model Governance: stamp model_card onto AI items & enforce per-workflow cost budget
+                    node_cost = 0.0
+                    for it in flat:
+                        if isinstance(it, dict) and isinstance(it.get("llm_usage"), dict):
+                            u = it["llm_usage"]
+                            node_cost += float(u.get("cost_usd") or 0.0)
+                            it.setdefault(
+                                "model_card",
+                                {
+                                    "provider": u.get("provider") or "",
+                                    "model": u.get("model") or it.get("model_used") or "",
+                                    "total_tokens": int(u.get("total_tokens") or 0),
+                                    "cost_usd": round(float(u.get("cost_usd") or 0.0), 6),
+                                },
+                            )
+                    cumulative_ai_cost_usd = round(cumulative_ai_cost_usd + node_cost, 6)
+                    if max_wf_cost_usd > 0 and cumulative_ai_cost_usd > max_wf_cost_usd:
+                        budget_err = f"CostBudgetExceeded: workflow cumulative AI cost (${cumulative_ai_cost_usd:.6f}) exceeded max_cost_usd (${max_wf_cost_usd:.6f})"
+                        errors.append(f"{label}: {budget_err}")
+                        port_outputs[nid] = {}
+                        rec = {
+                            "node_id": nid,
+                            "name": label,
+                            "type": ntype,
+                            "status": "error",
+                            "attempts": attempts,
+                            "duration_ms": dur_ms,
+                            "finished_offset_ms": fin_off,
+                            "input_count": 0 if is_trigger else len(in_items),
+                            "output_count": 0,
+                            "outputs": {},
+                            "error": budget_err,
+                        }
+                        node_results[nid] = rec
+                        await _emit({"event": "node_done", "result": rec})
+                        return
                     port_outputs[nid] = outputs
                     named_outputs[label] = flat
                     named_outputs[nid] = flat

@@ -7,11 +7,11 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
 ## Highlights
 
 - **Security Hardening for Local Single-User Use (S1–S5):**
-  - **Host & Origin Guard (S1):** `/api/*` rejects non-local `Host` headers and cross-site state-changing `Origin` headers (`403 Forbidden`), blocking browser-based CSRF and DNS-rebinding attacks against `localhost:8600`.
+  - **Host, Origin & Content-Type Guards (S1):** Every non-`/webhook/*` route validates `Host` (`localhost`/`127.0.0.1`/`::1` only — never `testserver`), every state-changing non-webhook request validates `Origin` (`403 Forbidden`), and `/api/*` + `/mcp` `POST`/`PUT`/`PATCH` requests require `Content-Type: application/json` (`415 Unsupported Media Type`) to enforce CORS preflight.
   - **Safe AST Math for AI Agents (S2):** The agent's `python_eval` tool uses a strict Python `ast` arithmetic evaluator (`+ - * / // % **`, `round`, `min`, `max`, `abs`, `sum`), refusing attribute access or sandbox escapes such as `().__class__`.
   - **Isolated Child Process for Python Code (S3):** `code_python` runs in a child subprocess with a configurable timeout (default `30s`) and POSIX memory cap (`resource.setrlimit`), preventing infinite loops from freezing the server. Clearly labelled *"Runs Python with full access to this machine."*
   - **Localhost-Only Docker Port (S4):** `docker-compose.yml` binds `"127.0.0.1:8600:8600"` only.
-  - **Safe Webhook Defaults (S5) & Secret Redaction:** Webhooks accept `POST` only by default (`405` on `GET` unless explicitly enabled), return only `{"execution_id", "status"}` (`202 Accepted`) unless a `Respond to Webhook` node builds a custom reply, and stored execution records redact vault secret values as `***`.
+  - **Safe Webhook Defaults (S5) & Secret Redaction:** Webhooks accept `POST` only by default (`405` on `GET`), require a `webhook_secret` (`X-Webhook-Secret`, `Bearer`, or HMAC-SHA256) unless explicitly marked `"public": true` (which `cli.py lint` warns on), return only `{"execution_id", "status"}` (`202 Accepted`) unless a `Respond to Webhook` node builds a custom reply, and redact stored vault secret values as `***`.
 - **Real Safe Expression Language (E1):**
   - Arithmetic (`{{ $json.amount * 1.15 }}`), JS ternary (`{{ $json.total > 1000 ? 'big' : 'small' }}`) and Python conditionals, missing paths return `None` without crashing, and errors name both field and expression.
   - Context: `$json`, `$input.all()`, `$input.first()`, `$node["X"].all() / .first() / .item / .json`, `$now`, `$today`, `$workflow.id/.name`, `$execution.id`, `$runIndex`, `$secret`, `$env`.
@@ -46,7 +46,7 @@ FlowForge gives you full n8n-class visual DAG automation completely locally — 
   - Inspector output viewer toggles between **JSON**, **Table**, and clickable **Schema** views; canvas includes **Undo/Redo** (`Ctrl+Z`/`Ctrl+Y`), **Copy/Paste/Duplicate** (`Ctrl+C`/`Ctrl+V`/`Ctrl+D`), draggable **Sticky Notes** (`+ Note`), **Quick Node Palette** (`Ctrl+K`), and **item counts on edges**.
 - **Guardrails & POPIA Compliance (A6) + MCP Both Ways (A4):**
   - `Guardrails (PII / Policy)` detects & masks South African 13-digit ID numbers (Luhn + `YYMMDD` validated), emails, phone numbers, and bank accounts, blocks prompt injection attempts, enforces blocklists/disclaimers, and routes across **`pass` / `flag` / `block`**.
-  - **MCP Server (`POST /mcp`, JSON-RPC 2.0):** Exposes FlowForge workflows as callable MCP tools (`initialize`, `tools/list`, `tools/call`) for Claude Desktop or any MCP client, paired with an **`MCP Client`** node.
+  - **MCP Server (`POST /mcp`, JSON-RPC 2.0):** Protected by `FLOWFORGE_MCP_TOKEN` Bearer auth (refuses all calls when unset), exposes **only** workflows with `"mcp_exposed": true`, derives each tool's `inputSchema` from its trigger fields, and returns only the final node's output (never the full execution record); paired with an **`MCP Client`** node.
 - **Beyond n8n — Governance & Zero Lock-In (Phase 6):**
   - **🧪 Simulate Mode:** Toggle dry-run (`🧪 Sim` or `cli.py run --simulate`) to intercept all side-effect nodes (HTTP POST/PUT/DELETE, email, notify, file/SQL writes, side-effect tools) and inspect exactly what would happen without sending anything.
   - **🔐 Tamper-Evident Audit Hash Chain:** Every persisted execution is SHA-256 hash-chained from `GENESIS`; `cli.py verify` / `GET /api/audit/verify` proves no historical execution or approval was altered.

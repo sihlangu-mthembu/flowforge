@@ -120,6 +120,16 @@ def lint_workflow(workflow: dict[str, Any]) -> dict[str, Any]:
                     "message": f"HTTP host '{m.group(1)}' is not in workflow settings.allowed_hosts.",
                 })
 
+        # Rule 6: Warn on public unauthenticated webhooks
+        if ntype == "webhook_trigger" and bool(cfg.get("public", False)) and not str(cfg.get("webhook_secret") or "").strip():
+            issues.append({
+                "severity": "warning",
+                "rule": "public_webhook_no_auth",
+                "node_id": nid,
+                "node_name": name,
+                "message": f"Webhook trigger '{name}' is marked public=true with no webhook_secret / HMAC auth.",
+            })
+
     errors = [i for i in issues if i["severity"] == "error"]
     warnings = [i for i in issues if i["severity"] == "warning"]
     return {

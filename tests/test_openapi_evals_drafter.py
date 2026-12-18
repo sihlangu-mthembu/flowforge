@@ -11,7 +11,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+from tests.test_helpers import local_test_client
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -153,7 +153,7 @@ class TestOpenAPIN8nEvalsAndDrafter(unittest.TestCase):
             server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     # Save 2 regression test cases on wf_webhook_triage
                     client.post(
                         "/api/workflows/wf_webhook_triage/eval-cases",
@@ -176,7 +176,7 @@ class TestOpenAPIN8nEvalsAndDrafter(unittest.TestCase):
                             ],
                         },
                     )
-                    ev_rep = client.post("/api/workflows/wf_webhook_triage/eval?min_score=1.0").json()
+                    ev_rep = client.post("/api/workflows/wf_webhook_triage/eval?min_score=1.0", json={}).json()
                     self.assertTrue(ev_rep["gate_passed"])
                     self.assertEqual(ev_rep["score"], 1.0)
                     self.assertEqual(ev_rep["passed_cases"], 2)

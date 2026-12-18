@@ -327,14 +327,18 @@ class Store:
         wf_id = str(data.get("id") or f"wf_{uuid.uuid4().hex[:8]}")
         existing = self.get_workflow(wf_id)
         created = existing["created_at"] if existing else now
+        settings = dict(data.get("settings")) if isinstance(data.get("settings"), dict) else dict(existing.get("settings", {}) if existing else {})
+        if data.get("mcp_exposed") is not None:
+            settings["mcp_exposed"] = bool(data["mcp_exposed"])
         wf = {
             "id": wf_id,
             "name": str(data.get("name") or "Untitled Workflow"),
             "description": str(data.get("description") or ""),
             "active": bool(data.get("active", False)),
+            "mcp_exposed": bool(settings.get("mcp_exposed", False)),
             "nodes": data.get("nodes") or [],
             "edges": data.get("edges") or [],
-            "settings": data.get("settings") if isinstance(data.get("settings"), dict) else (existing.get("settings", {}) if existing else {}),
+            "settings": settings,
             "created_at": created,
             "updated_at": now,
         }
@@ -429,6 +433,7 @@ class Store:
             "name": row["name"],
             "description": row["description"],
             "active": bool(row["active"]),
+            "mcp_exposed": bool(settings.get("mcp_exposed", False)),
             "nodes": json.loads(row["nodes_json"]),
             "edges": json.loads(row["edges_json"]),
             "settings": settings,

@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+from tests.test_helpers import local_test_client
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -59,12 +59,16 @@ class TestBinaryDataE7AndRunToolT1(unittest.TestCase):
             server.store = Store(db_path)
             server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
+            pdf_wf = server.store.get_workflow("wf_pdf_to_csv")
+            pdf_wf["nodes"][0]["config"]["webhook_secret"] = "pdf-secret-77"
+            server.store.save_workflow(pdf_wf)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     pdf_bytes = _make_minimal_pdf("Invoice INV-2026-77 Total ZAR 12500")
                     resp = client.post(
                         "/webhook/wf_pdf_to_csv",
                         files={"file": ("invoice.pdf", pdf_bytes, "application/pdf")},
+                        headers={"X-Webhook-Secret": "pdf-secret-77"},
                     )
                     self.assertEqual(resp.status_code, 202)
                     ex_id = resp.json()["execution_id"]
@@ -182,7 +186,7 @@ class TestBinaryDataE7AndRunToolT1(unittest.TestCase):
             server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     # /api/tools exposes allowlist
                     tools_r = client.get("/api/tools").json()["tools"]
                     self.assertIn("data_quality_monitor", {t["name"] for t in tools_r})

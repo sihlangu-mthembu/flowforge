@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+from tests.test_helpers import local_test_client
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -29,7 +29,7 @@ class TestVersionsHistoryAndReplayE8E9(unittest.TestCase):
             server.store = Store(db_path)
             server.job_queue = JobQueue(lambda: server.store)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     v1_payload = {
                         "id": "wf_ver_test",
                         "name": "Original Flow",
@@ -59,7 +59,7 @@ class TestVersionsHistoryAndReplayE8E9(unittest.TestCase):
                     self.assertIn("renamed", versions[0]["summary"])
 
                     # Rollback to v1 -> exact canonical JSON restored!
-                    restored = client.post("/api/workflows/wf_ver_test/rollback/1").json()
+                    restored = client.post("/api/workflows/wf_ver_test/rollback/1", json={}).json()
                     self.assertEqual(canonical_workflow_json(restored), snap_v1)
 
                     versions_after = client.get("/api/workflows/wf_ver_test/versions").json()["versions"]
@@ -109,7 +109,7 @@ class TestVersionsHistoryAndReplayE8E9(unittest.TestCase):
             server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     # Run with huge payload -> stored output truncated cleanly with note
                     big_str = "X" * 5000
                     big_run = client.post(
@@ -126,7 +126,7 @@ class TestVersionsHistoryAndReplayE8E9(unittest.TestCase):
                     ).json()
                     self.assertEqual(r_norm["node_results"]["w3"]["outputs"]["main"][0]["invoice_id"], "REPLAY-7")
 
-                    replayed = client.post(f"/api/executions/{r_norm['id']}/replay").json()
+                    replayed = client.post(f"/api/executions/{r_norm['id']}/replay", json={}).json()
                     self.assertEqual(replayed["trigger_type"], "replay")
                     self.assertEqual(replayed["status"], "success")
                     self.assertEqual(replayed["node_results"]["w3"]["outputs"]["main"][0]["invoice_id"], "REPLAY-7")

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-from fastapi.testclient import TestClient
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -24,6 +24,7 @@ from flowforge.linter import lint_workflow  # noqa: E402
 from flowforge.queue import JobQueue  # noqa: E402
 from flowforge.seed import seed_if_empty  # noqa: E402
 from flowforge.storage import Store  # noqa: E402
+from tests.test_helpers import local_test_client  # noqa: E402
 
 
 class TestBeyondN8nA4A6Phase6(unittest.TestCase):
@@ -112,8 +113,12 @@ class TestBeyondN8nA4A6Phase6(unittest.TestCase):
             server.store = Store(db_path)
             server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
+            # Opt wf_reconcile_and_summarize into MCP exposure
+            rec_wf = server.store.get_workflow("wf_reconcile_and_summarize")
+            rec_wf["mcp_exposed"] = True
+            server.store.save_workflow(rec_wf)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     # A6 seeded POPIA Guardrails workflow routes 3 items across pass / flag / block!
                     gr = client.post("/api/workflows/wf_guardrails_compliance/run", json={}).json()
                     self.assertEqual(gr["status"], "success")
@@ -122,22 +127,25 @@ class TestBeyondN8nA4A6Phase6(unittest.TestCase):
                     self.assertEqual(gr["node_results"]["gr5"]["output_count"], 1)  # blocked prompt injection
                     self.assertIn("[SA_ID_REDACTED]", gr["node_results"]["gr4"]["outputs"]["main"][0]["masked_text"])
 
-                    # A4 MCP Server JSON-RPC 2.0: initialize, tools/list, tools/call
-                    init_r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).json()
-                    self.assertEqual(init_r["result"]["serverInfo"]["name"], "FlowForge")
+                    # A4 MCP Server JSON-RPC 2.0 (authenticated with FLOWFORGE_MCP_TOKEN + mcp_exposed=true)
+                    with patch.dict(os.environ, {"FLOWFORGE_MCP_TOKEN": "test_mcp_tok_123"}):
+                        mcp_hdr = {"Authorization": "Bearer test_mcp_tok_123"}
+                        init_r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, headers=mcp_hdr).json()
+                        self.assertEqual(init_r["result"]["serverInfo"]["name"], "FlowForge")
 
-                    list_r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).json()
-                    tool_names = {t["name"] for t in list_r["result"]["tools"]}
-                    self.assertIn("wf_reconcile_and_summarize", tool_names)
+                        list_r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, headers=mcp_hdr).json()
+                        tool_names = {t["name"] for t in list_r["result"]["tools"]}
+                        self.assertEqual(tool_names, {"wf_reconcile_and_summarize"})
 
-                    call_r = client.post(
-                        "/mcp",
-                        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "wf_reconcile_and_summarize", "arguments": {}}},
-                    ).json()
-                    self.assertFalse(call_r["result"]["isError"])
-                    mcp_ex = json.loads(call_r["result"]["content"][0]["text"])
-                    self.assertEqual(mcp_ex["trigger_type"], "mcp")
-                    self.assertEqual(mcp_ex["status"], "success")
+                        call_r = client.post(
+                            "/mcp",
+                            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "wf_reconcile_and_summarize", "arguments": {}}},
+                            headers=mcp_hdr,
+                        ).json()
+                        self.assertFalse(call_r["result"]["isError"])
+                        mcp_final = json.loads(call_r["result"]["content"][0]["text"])
+                        self.assertNotIn("node_results", mcp_final)
+                        self.assertTrue(isinstance(mcp_final, (dict, list)))
 
                     # P6.1 Simulate Mode: write_json & smtp_send do NOT touch disk or SMTP!
                     server.store.save_workflow(

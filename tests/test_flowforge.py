@@ -14,7 +14,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+from tests.test_helpers import local_test_client
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -247,7 +247,7 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
             server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     # 54 built-ins + 2 drop-in plugins = 56 nodes
                     r = client.get("/api/nodes")
                     self.assertEqual(r.status_code, 200)
@@ -271,7 +271,7 @@ class TestCronImporterCredentialsAndAPI(unittest.TestCase):
 
                     # Health + Plugin hot-reload
                     self.assertEqual(client.get("/api/health").json()["nodes"], 56)
-                    self.assertEqual(client.post("/api/plugins/reload").json()["count"], 56)
+                    self.assertEqual(client.post("/api/plugins/reload", json={}).json()["count"], 56)
 
                     # Typed Credentials CRUD + Header Injection (Bearer, Basic, API Key)
                     c1 = client.post("/api/credentials", json={"name": "Stripe", "kind": "bearer", "data": {"token": "tok_live_999"}})

@@ -49,8 +49,9 @@ job_queue = JobQueue(lambda: store)
 _last_scheduled: dict[str, float] = {}
 _oauth_pkce_pending: dict[str, dict[str, Any]] = {}
 VALID_CRED_KINDS = {"bearer", "basic", "api_key_header", "oauth2", "smtp"}
-ALLOWED_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "testserver"}
+ALLOWED_LOCAL_HOSTS: set[str] = {"localhost", "127.0.0.1", "::1", "[::1]"}
 STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+JSON_REQUIRED_METHODS = {"POST", "PUT", "PATCH"}
 
 
 def _extract_hostname(host_header: str) -> str:
@@ -193,25 +194,41 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="FlowForge", version="1.1.0", lifespan=lifespan)
 
 
-# --- S1: Local-only Host & Origin protection middleware for /api/* ---
+# --- S1: Local-only Host, Origin & Content-Type protection middleware ---
 @app.middleware("http")
 async def local_host_and_origin_guard(request: Request, call_next):
-    if request.url.path.startswith("/api/"):
+    path = request.url.path
+    method = request.method.upper()
+    is_webhook = path.startswith("/webhook/")
+
+    if not is_webhook:
         host_header = request.headers.get("host", "")
         hostname = _extract_hostname(host_header)
         if hostname not in ALLOWED_LOCAL_HOSTS:
             return JSONResponse({"detail": f"Forbidden Host header: {host_header}"}, status_code=403)
-        if request.method.upper() in STATE_CHANGING_METHODS:
+
+        if method in STATE_CHANGING_METHODS:
             origin = (request.headers.get("origin") or "").strip()
             if origin:
                 parsed = urlparse(origin)
                 o_host = (parsed.hostname or "").lower()
-                if o_host not in {"localhost", "127.0.0.1", "::1"}:
+                allowed_origin_hosts = {h.strip("[]") for h in ALLOWED_LOCAL_HOSTS}
+                if o_host not in allowed_origin_hosts:
                     return JSONResponse({"detail": f"Forbidden cross-site Origin: {origin}"}, status_code=403)
                 # If both Host and Origin specify ports, they must match
                 host_port = host_header.rsplit(":", 1)[1] if ":" in host_header and not host_header.endswith("]") else None
                 if parsed.port and host_port and str(parsed.port) != host_port:
                     return JSONResponse({"detail": f"Origin port mismatch: {origin}"}, status_code=403)
+
+    # Require Content-Type: application/json on /mcp and /api/* POST/PUT/PATCH to force CORS preflight
+    if (path == "/mcp" or path.startswith("/api/")) and method in JSON_REQUIRED_METHODS:
+        ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return JSONResponse(
+                {"detail": "Unsupported Media Type: Content-Type must be application/json"},
+                status_code=415,
+            )
+
     return await call_next(request)
 
 
@@ -224,6 +241,7 @@ class WorkflowPayload(BaseModel):
     name: str = "Untitled Workflow"
     description: str = ""
     active: bool = False
+    mcp_exposed: bool | None = None
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     settings: dict[str, Any] = {}
@@ -1029,12 +1047,18 @@ async def webhook_receiver(wf_id: str, request: Request):
     raw_bytes = b"" if is_multipart else await request.body()
     secrets = store.get_secrets_map()
 
-    # Optional webhook HMAC-SHA256 / secret auth
-    raw_secret = wh_cfg.get("webhook_secret") or ""
-    if raw_secret:
-        resolved_secret = str(resolve_value(raw_secret, {}, {}, secrets)).strip()
-        if resolved_secret and not verify_webhook_auth(resolved_secret, request.headers, raw_bytes):
+    # S5+: Webhook auth required by default; unauthenticated calls allowed ONLY with explicit public=true
+    is_public = bool(wh_cfg.get("public", False))
+    raw_secret = str(wh_cfg.get("webhook_secret") or "").strip()
+    resolved_secret = str(resolve_value(raw_secret, {}, {}, secrets)).strip() if raw_secret else ""
+    if resolved_secret:
+        if not verify_webhook_auth(resolved_secret, request.headers, raw_bytes):
             raise HTTPException(status_code=401, detail="Invalid or missing webhook secret / HMAC-SHA256 signature")
+    elif not is_public:
+        raise HTTPException(
+            status_code=401,
+            detail="Webhook requires authentication (set webhook_secret on trigger, or explicitly set public=true)",
+        )
 
     pre_ex_id = f"ex_{uuid.uuid4().hex[:10]}"
     if is_multipart:
@@ -1095,10 +1119,118 @@ async def webhook_receiver(wf_id: str, request: Request):
     return PlainTextResponse(str(resp_body), status_code=status_code, headers=resp_headers)
 
 
+def _is_mcp_exposed(wf: dict[str, Any]) -> bool:
+    return bool(wf.get("mcp_exposed") is True or (wf.get("settings") or {}).get("mcp_exposed") is True)
+
+
+def _infer_json_type(val: Any) -> str:
+    if isinstance(val, bool):
+        return "boolean"
+    if isinstance(val, int):
+        return "integer"
+    if isinstance(val, float):
+        return "number"
+    if isinstance(val, list):
+        return "array"
+    if isinstance(val, dict):
+        return "object"
+    return "string"
+
+
+def _build_mcp_input_schema(wf: dict[str, Any]) -> dict[str, Any]:
+    """Derive an MCP tool JSON Schema from the workflow's trigger node configuration."""
+    trig = next((n for n in (wf.get("nodes") or []) if n.get("type") in TRIGGER_TYPES), None)
+    if not trig:
+        return {"type": "object", "properties": {}}
+    cfg = trig.get("config") or {}
+
+    explicit = cfg.get("input_schema")
+    if isinstance(explicit, str) and explicit.strip():
+        try:
+            explicit = json.loads(explicit)
+        except ValueError:
+            explicit = None
+    if isinstance(explicit, dict) and explicit.get("type") == "object":
+        return explicit
+
+    raw_sample = cfg.get("sample_payload") if trig.get("type") == "webhook_trigger" else cfg.get("payload")
+    parsed: Any = None
+    if isinstance(raw_sample, str) and raw_sample.strip():
+        try:
+            parsed = json.loads(raw_sample)
+        except ValueError:
+            parsed = None
+    elif isinstance(raw_sample, (dict, list)):
+        parsed = raw_sample
+
+    sample_obj: dict[str, Any] | None = None
+    if isinstance(parsed, dict):
+        sample_obj = parsed
+    elif isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        sample_obj = parsed[0]
+
+    props: dict[str, Any] = {}
+    if sample_obj:
+        for k, v in sample_obj.items():
+            props[str(k)] = {"type": _infer_json_type(v)}
+    return {"type": "object", "properties": props}
+
+
+def _extract_final_node_output(wf: dict[str, Any], saved: dict[str, Any]) -> Any:
+    """Return only the terminal executed node's output, never the full execution record."""
+    if saved.get("status") != "success":
+        return {"status": saved.get("status"), "error": saved.get("error")}
+    node_results = saved.get("node_results") or {}
+    edges = wf.get("edges") or []
+    sources_with_outgoing = {e.get("source") for e in edges if e.get("source")}
+
+    executed = [
+        (nid, rec)
+        for nid, rec in node_results.items()
+        if isinstance(rec, dict) and rec.get("status") in ("success", "pinned", "handled_error")
+    ]
+    if not executed:
+        return {}
+
+    # Prefer terminal (sink) nodes that executed and produced output
+    terminals = [(nid, rec) for nid, rec in executed if nid not in sources_with_outgoing]
+    candidates = terminals if terminals else executed
+    candidates.sort(key=lambda pair: float(pair[1].get("finished_offset_ms") or 0.0))
+
+    # Pick the last executed terminal node that actually emitted items
+    chosen_rec = candidates[-1][1]
+    for _nid, rec in reversed(candidates):
+        flat = [it for plist in (rec.get("outputs") or {}).values() for it in plist]
+        if flat:
+            chosen_rec = rec
+            break
+
+    flat_out = [it for plist in (chosen_rec.get("outputs") or {}).values() for it in plist]
+    if len(flat_out) == 1:
+        return flat_out[0]
+    return flat_out
+
+
 # --- A4: Model Context Protocol (MCP) JSON-RPC 2.0 Server Endpoint ---
 @app.post("/mcp")
 async def mcp_server_endpoint(request: Request):
-    """Expose FlowForge workflows as callable MCP tools for Claude Desktop or any MCP client."""
+    """Expose explicitly opted-in FlowForge workflows (mcp_exposed=true) as Bearer-authenticated MCP tools."""
+    expected_token = (os.getenv("FLOWFORGE_MCP_TOKEN") or "").strip()
+    if not expected_token:
+        return JSONResponse(
+            {"detail": "MCP endpoint disabled: FLOWFORGE_MCP_TOKEN environment variable is not set"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    auth = (request.headers.get("authorization") or "").strip()
+    provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not provided or not hmac.compare_digest(provided, expected_token):
+        return JSONResponse(
+            {"detail": "Unauthorized: invalid or missing Bearer token for /mcp"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     try:
         req = await request.json()
     except Exception:
@@ -1122,10 +1254,12 @@ async def mcp_server_endpoint(request: Request):
     if method == "tools/list":
         tools = []
         for wf in store.list_workflows():
+            if not _is_mcp_exposed(wf):
+                continue
             tools.append({
                 "name": wf["id"],
                 "description": f"{wf['name']} — {wf.get('description') or 'FlowForge workflow'}",
-                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": True},
+                "inputSchema": _build_mcp_input_schema(wf),
             })
         return {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": tools}}
 
@@ -1133,8 +1267,8 @@ async def mcp_server_endpoint(request: Request):
         wf_id = str(params.get("name") or "").strip()
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         wf = store.get_workflow(wf_id)
-        if not wf:
-            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": f"Workflow tool not found: {wf_id}"}}
+        if not wf or not _is_mcp_exposed(wf):
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": f"Workflow tool not found or not MCP-exposed: {wf_id}"}}
         rec = await run_workflow(
             wf,
             store.get_secrets_map(),
@@ -1143,12 +1277,13 @@ async def mcp_server_endpoint(request: Request):
             store=store,
         )
         saved = store.save_execution(rec)
+        final_output = _extract_final_node_output(wf, saved)
         return {
             "jsonrpc": "2.0",
             "id": rpc_id,
             "result": {
                 "isError": saved["status"] != "success",
-                "content": [{"type": "text", "text": json.dumps(saved, indent=2)}],
+                "content": [{"type": "text", "text": json.dumps(final_output, indent=2)}],
             },
         }
 

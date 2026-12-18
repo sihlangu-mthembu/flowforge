@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from fastapi.testclient import TestClient
+from tests.test_helpers import local_test_client
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -175,7 +175,7 @@ class TestTransformsAndIntegrationsB2B3B4(unittest.TestCase):
             server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     ex = client.post("/api/workflows/wf_reconcile_and_summarize/run", json={}).json()
                     self.assertEqual(ex["status"], "success")
                     self.assertEqual(ex["node_results"]["rc3"]["outputs"]["main"][0]["sum"], 5000.0)
@@ -184,9 +184,9 @@ class TestTransformsAndIntegrationsB2B3B4(unittest.TestCase):
 
                     # B4: Credential test endpoint
                     c_ok = client.post("/api/credentials", json={"name": "MyBearer", "kind": "bearer", "data": {"token": "abc"}}).json()
-                    self.assertTrue(client.post(f"/api/credentials/{c_ok['id']}/test").json()["ok"])
+                    self.assertTrue(client.post(f"/api/credentials/{c_ok['id']}/test", json={}).json()["ok"])
                     c_bad = client.post("/api/credentials", json={"name": "EmptyBearer", "kind": "bearer", "data": {"token": ""}}).json()
-                    self.assertFalse(client.post(f"/api/credentials/{c_bad['id']}/test").json()["ok"])
+                    self.assertFalse(client.post(f"/api/credentials/{c_bad['id']}/test", json={}).json()["ok"])
 
                     # B4: OAuth2 PKCE start + callback exchange
                     c_oa = client.post(

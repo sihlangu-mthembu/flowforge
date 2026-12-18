@@ -8,7 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+from tests.test_helpers import local_test_client
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -31,7 +31,7 @@ class TestWaitResumeAndRetryE5E6(unittest.TestCase):
                 server.store = Store(db_path)
                 server.job_queue = JobQueue(lambda: server.store)
                 seed_if_empty(server.store)
-                with TestClient(server.app) as client1:
+                with local_test_client() as client1:
                     r1 = client1.post("/api/workflows/wf_payment_approval/run", json={})
                     self.assertEqual(r1.status_code, 200)
                     ex1 = r1.json()
@@ -43,7 +43,7 @@ class TestWaitResumeAndRetryE5E6(unittest.TestCase):
                 # Simulate FULL SERVER RESTART: brand-new Store & JobQueue (runs mark_interrupted_on_startup)
                 server.store = Store(db_path)
                 server.job_queue = JobQueue(lambda: server.store)
-                with TestClient(server.app) as client2:
+                with local_test_client() as client2:
                     # Waiting run MUST survive restart (NOT marked interrupted!)
                     still_waiting = client2.get(f"/api/executions/{ex1_id}").json()
                     self.assertEqual(still_waiting["status"], "waiting")
@@ -127,7 +127,7 @@ class TestWaitResumeAndRetryE5E6(unittest.TestCase):
                         ],
                     }
                 )
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     # Duration wait auto-resumes via scheduler loop
                     ex = client.post("/api/workflows/wf_wait_dur/run", json={}).json()
                     self.assertEqual(ex["status"], "waiting")
@@ -198,7 +198,7 @@ class TestWaitResumeAndRetryE5E6(unittest.TestCase):
                 }
                 server.store.save_workflow(wf_5)
 
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     # Run 1: fails at Step 3 -> Error Workflow auto-triggers & writes alert log!
                     fail_ex = client.post("/api/workflows/wf_five_steps/run", json={}).json()
                     self.assertEqual(fail_ex["status"], "error")
@@ -219,7 +219,7 @@ class TestWaitResumeAndRetryE5E6(unittest.TestCase):
                     server.store.save_workflow(wf_5)
 
                     # E6: Retry from failed node (auto-detects n3) -> ONLY n3, n4, n5 execute!
-                    retried = client.post(f"/api/executions/{fail_ex['id']}/retry").json()
+                    retried = client.post(f"/api/executions/{fail_ex['id']}/retry", json={}).json()
                     self.assertEqual(retried["status"], "success")
                     self.assertTrue(retried["node_results"]["n1"].get("reused"))
                     self.assertTrue(retried["node_results"]["n2"].get("reused"))

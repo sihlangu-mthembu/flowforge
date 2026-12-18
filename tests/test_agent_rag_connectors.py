@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from fastapi.testclient import TestClient
+from tests.test_helpers import local_test_client
 
 import server
 from flowforge.engine import run_workflow
@@ -224,7 +224,7 @@ class TestAgentRAGAndConnectors(unittest.TestCase):
             server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     run = client.post("/api/workflows/wf_rag_policy_qa/run", json={}).json()
                     self.assertEqual(run["status"], "success")
                     self.assertEqual(run["node_results"]["rg6"]["outputs"]["main"][0]["status"], "VERIFIED_CITATIONS")

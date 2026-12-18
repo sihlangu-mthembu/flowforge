@@ -190,11 +190,12 @@ BUILTIN_NODES: list[dict[str, Any]] = [
         "icon": "⚡",
         "inputs": [],
         "outputs": ["main"],
-        "description": "Trigger via live HTTP POST to /webhook/<workflow_id> with optional HMAC/token auth.",
+        "description": "Trigger via live HTTP POST to /webhook/<workflow_id>. Requires webhook_secret (or explicit public=true).",
         "fields": [
-            {"name": "sample_payload", "label": "Sample payload (for manual test runs)", "kind": "json", "default": '{"event": "invoice.created", "amount": 4200, "customer": "Acme Logistics"}'},
+            {"name": "sample_payload", "label": "Sample payload (for manual test runs & MCP inputSchema)", "kind": "json", "default": '{"event": "invoice.created", "amount": 4200, "customer": "Acme Logistics"}'},
             {"name": "allowed_methods", "label": "Allowed HTTP methods (default POST only)", "kind": "select", "options": ["POST", "POST,PUT", "GET,POST", "ANY"], "default": "POST"},
-            {"name": "webhook_secret", "label": "Auth secret (optional — checks X-Webhook-Secret or X-Hub-Signature-256)", "kind": "text", "default": ""},
+            {"name": "webhook_secret", "label": "Auth secret (required by default — X-Webhook-Secret, Bearer, or HMAC-SHA256)", "kind": "text", "default": ""},
+            {"name": "public", "label": "Allow unauthenticated public access (not recommended)", "kind": "boolean", "default": False},
         ],
     },
     {

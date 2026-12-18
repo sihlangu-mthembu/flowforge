@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from fastapi.testclient import TestClient
+from tests.test_helpers import local_test_client
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -168,7 +168,7 @@ class TestAIUnifiedLayerAndCheckedExtract(unittest.TestCase):
             server.job_queue = JobQueue(lambda: server.store)
             seed_if_empty(server.store)
             try:
-                with TestClient(server.app) as client:
+                with local_test_client() as client:
                     ex = client.post("/api/workflows/wf_invoice_extract_verify/run", json={}).json()
                     self.assertEqual(ex["status"], "success")
                     self.assertEqual(ex["node_results"]["ex3"]["status"], "success")

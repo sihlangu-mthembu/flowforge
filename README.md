@@ -115,7 +115,7 @@ docker compose up -d
 - **Single-user local tool:** No user sign-in, RBAC, SSO, or multi-tenant isolation yet (intentional for local single-machine use; Host/Origin guards protect the local API).
 - **Python Code node trust boundary:** Runs Python in a child process with timeout (and POSIX `RLIMIT_AS` memory cap; Windows enforces timeout only) with **full access to the local machine**. Only run code you trust.
 - **Optional heavyweight extras not bundled by default:** Installing `sentence-transformers` enables neural `BAAI/bge-small-en-v1.5` embeddings for RAG (defaults to zero-dependency `local_hash` + BM25 hybrid or Ollama embeddings); installing `paramiko` enables SSH SFTP transport (`ftp`/`ftps`/`local_mirror` work out of the box).
-- **GitHub Actions CI template:** A ready-to-run Python 3.11–3.13 CI workflow is included at `docs/ci.yml` — copy it to `.github/workflows/ci.yml` once your GitHub token has the `workflow` scope (`gh auth refresh -s workflow`).
+- **GitHub Actions CI:** Automated Python 3.11–3.13 matrix runs the full 89-test offline suite, `cli.py lint`, and `cli.py verify` on every push and PR via `.github/workflows/ci.yml`.
 - **Secrets key location:** Fernet encryption key is stored locally in gitignored `data/.vault.key` (suitable for single-laptop use; move to a KMS before any shared deployment).
 
 ## License

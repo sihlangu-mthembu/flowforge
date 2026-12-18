@@ -200,8 +200,9 @@ class TestAgentRAGAndConnectors(unittest.TestCase):
         self.assertEqual(hits[0]["chunk_id"], chunks[0]["chunk_id"])
 
         # Valid citation passes
+        cid0 = chunks[0]["chunk_id"]
         ok_good, det_good = verify_citations(
-            f'According to [{f"cite:{chunks[0]['chunk_id']}"}], "Single issuer exposure shall not exceed 10% of portfolio NAV."',
+            f'According to [cite:{cid0}], "Single issuer exposure shall not exceed 10% of portfolio NAV."',
             hits,
         )
         self.assertTrue(ok_good, det_good)
